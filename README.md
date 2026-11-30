@@ -8,7 +8,7 @@ The 3D is drawn by code on your PC: there's no GPU, Blender or download needed, 
 
 ## Getting started
 
-1. Download the newest **3DExplainer-Windows-vX.zip** from [Releases](https://github.com/kefirman9000/3d-explainer/releases) and unzip it anywhere.
+1. Download the newest **3DExplainer-Windows-vX.zip** from [Releases](https://github.com/kefirman9000/3d-explainer/releases) (or the [`releases`](releases) folder) and unzip it anywhere.
 2. Double-click **Start 3D Explainer.bat**. The first run installs Python, the app's parts and (if you say Y) Ollama. Later runs open straight away.
 3. Type a topic, press **▶ Make my video**, and come back to a finished video in the `output` folder.
 
