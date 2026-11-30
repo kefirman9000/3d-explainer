@@ -11,6 +11,18 @@ from . import models as MD
 from .engine import Look, heightfield, merge, disc, box, ico_sphere, tube, rgb, mix, Mesh, cone, uv_sphere
 
 
+_TAG = [0]
+
+
+def M(*a, **k):
+    """Place one piece of scenery; its parts share a tag so it is kept or removed as a whole."""
+    _TAG[0] += 1
+    ms = MD.M(*a, **k)
+    for m in ms:
+        m.tag = f"scenery{_TAG[0]}"
+    return ms
+
+
 def _rng(seed):
     return np.random.default_rng(seed)
 
@@ -36,7 +48,7 @@ def _scatter(rng, name, n, r0, r1, scale=(0.8, 1.3), back_only=False, color=None
     out = []
     for x, z in _ring_positions(rng, n, r0, r1, back_only, avoid_front):
         s = rng.uniform(*scale)
-        out += MD.M(MD.build(name, t, color), (x, 0, z), (0, rng.uniform(0, 360), 0), s)
+        out += M(MD.build(name, t, color), (x, 0, z), (0, rng.uniform(0, 360), 0), s)
     return out
 
 
@@ -55,7 +67,7 @@ def _terrain_ring(rng, color_fn, amp=1.2, flat=4.5, size=40, n=56, rough=0.35):
 def _craters(rng, n, r0, r1):
     out = []
     for x, z in _ring_positions(rng, n, r0, r1, avoid_front=False):
-        out += MD.M(MD.build("crater"), (x, 0.0, z), (0, 0, 0), rng.uniform(0.4, 1.1))
+        out += M(MD.build("crater"), (x, 0.0, z), (0, 0, 0), rng.uniform(0.4, 1.1))
     for m in out:
         m.shadow = False
     return out
@@ -110,8 +122,8 @@ def env_grass(seed=1, t=0.0):
 def env_park(seed=1, t=0.0):
     rng = _rng(seed)
     look, out = env_grass(seed, t)
-    out += MD.M(MD.build("bench"), (-3.6, 0, -2.6), (0, 20, 0))
-    out += MD.M(MD.build("streetlamp"), (3.8, 0, -2.4), (0, 180, 0))
+    out += M(MD.build("bench"), (-3.6, 0, -2.6), (0, 20, 0))
+    out += M(MD.build("streetlamp"), (3.8, 0, -2.4), (0, 180, 0))
     out += [disc(1.6, 32, "#d4a373", y=0.005, shadow=False).moved((0, 0, 0), (0, 0, 0), (3.5, 1, 0.6))]
     return look, out
 
@@ -139,11 +151,11 @@ def env_jungle(seed=1, t=0.0):
 def env_farm(seed=1, t=0.0):
     rng = _rng(seed)
     look, out = env_grass(seed, t)
-    out += MD.M(MD.build("barn"), (-4.5, 0, -4.5), (0, 25, 0), 1.4)
-    out += MD.M(MD.build("windmill", t), (5.0, 0, -6.0), (0, -20, 0), 1.3)
-    out += MD.M(MD.build("fence"), (-1.5, 0, -3.6), (0, 0, 0), 1.0)
-    out += MD.M(MD.build("fence"), (1.5, 0, -3.6), (0, 0, 0), 1.0)
-    out += MD.M(MD.build("cow", t), (3.8, 0, -3.5), (0, -40, 0), 0.9)
+    out += M(MD.build("barn"), (-4.5, 0, -4.5), (0, 25, 0), 1.4)
+    out += M(MD.build("windmill", t), (5.0, 0, -6.0), (0, -20, 0), 1.3)
+    out += M(MD.build("fence"), (-1.5, 0, -3.6), (0, 0, 0), 1.0)
+    out += M(MD.build("fence"), (1.5, 0, -3.6), (0, 0, 0), 1.0)
+    out += M(MD.build("cow", t), (3.8, 0, -3.5), (0, -40, 0), 0.9)
     return look, out
 
 
@@ -165,12 +177,12 @@ def env_city(seed=1, t=0.0, night=False):
             fl = int(rng.integers(4, 13 + row * 6))
             col = pal[k % len(pal)] if not night else "#ffd166"
             k += 1
-            out += MD.M(MD.m_building(t, col, fl), (x + rng.uniform(-0.3, 0.3), 0, z + rng.uniform(-0.5, 0.5)),
+            out += M(MD.m_building(t, col, fl), (x + rng.uniform(-0.3, 0.3), 0, z + rng.uniform(-0.5, 0.5)),
                         (0, 0, 0), (rng.uniform(1.1, 1.6), 1, rng.uniform(1.0, 1.4)))
-    for x in (-5, 5):
-        out += MD.M(MD.build("streetlamp"), (x, 0, 2.2), (0, 90 if x < 0 else -90, 0))
+    for x in (-8, 8):
+        out += M(MD.build("streetlamp"), (x, 0, 2.2), (0, 90 if x < 0 else -90, 0))
     for x in (-7.5, 7.5):
-        out += MD.M(MD.build("tree"), (x, 0, 1.3), (0, 0, 0), 1.1)
+        out += M(MD.build("tree"), (x, 0, 1.3), (0, 0, 0), 1.1)
     return look, out
 
 
@@ -189,7 +201,7 @@ def env_moon(seed=1, t=0.0):
     out += _craters(rng, 9, 2.0, 12)
     out += _scatter(rng, "rock", 8, 3.0, 10, (0.3, 0.8), color="#7d8288")
     earth = MD.build("earth", t * 0.2)
-    out += MD.M(earth, (-6.5, 1.2, -20), (0, 0, 0), 2.6)
+    out += M(earth, (-6.5, 1.2, -20), (0, 0, 0), 2.6)
     for m in out[-len(earth):]:
         m.shadow = False
     return look, out
@@ -220,7 +232,7 @@ def env_desert(seed=1, t=0.0):
 
 def env_egypt(seed=1, t=0.0):
     look, out = env_desert(seed, t)
-    out += MD.M(MD.build("pyramids"), (3.5, 0, -11), (0, 20, 0), 3.0)
+    out += M(MD.build("pyramids"), (3.5, 0, -11), (0, 20, 0), 3.0)
     return look, out
 
 
@@ -231,9 +243,9 @@ def env_beach(seed=1, t=0.0):
     foam = [tube([(x, 0.02, -2.6 + 0.25 * math.sin(x * 0.8 + t)) for x in np.linspace(-14, 14, 40)], 0.06, 4,
                  "#ffffff", shadow=False)]
     out = [sea] + foam
-    out += MD.M(MD.build("palm", t), (-4.2, 0, -1.5), (0, 0, 0), 1.4)
-    out += MD.M(MD.build("palm", t), (4.6, 0, -0.5), (0, 120, 0), 1.2)
-    out += MD.M(MD.build("ship", t), (6, -0.2, -14), (0, -20, 0), 1.2)
+    out += M(MD.build("palm", t), (-4.2, 0, -1.5), (0, 0, 0), 1.4)
+    out += M(MD.build("palm", t), (4.6, 0, -0.5), (0, 120, 0), 1.2)
+    out += M(MD.build("ship", t), (6, -0.2, -14), (0, -20, 0), 1.2)
     return look, out
 
 
@@ -296,7 +308,7 @@ def env_mountains(seed=1, t=0.0):
 def env_volcanic(seed=1, t=0.0):
     rng = _rng(seed)
     look = Look("#6a040f", "#e85d04", "#3d2b1f", "#5c3d2e", fog=0.5, light=(0.3, 0.8, 0.5), ambient=0.35)
-    out = MD.M(MD.build("volcano", t), (2, 0, -11), (0, 0, 0), 4.0)
+    out = M(MD.build("volcano", t), (2, 0, -11), (0, 0, 0), 4.0)
     out += _scatter(rng, "rock", 10, 3.5, 10, (0.4, 1.0), color="#212529")
     return look, out
 
@@ -305,7 +317,7 @@ def env_space(seed=1, t=0.0):
     rng = _rng(seed)
     look = Look("#0b0c2a", "#1d1145", "#000000", "#000000", fog=0.0, floor_on=False, stars=True, ambient=0.3,
                 light=(-0.7, 0.4, 0.6))
-    out = MD.M(MD.build("planet", t * 0.3), (16, 2, -34), (0, 0, 0), 3.0)
+    out = M(MD.build("planet", t * 0.3), (16, 2, -34), (0, 0, 0), 3.0)
     for m in out:
         m.shadow = False
     return look, out
@@ -319,9 +331,9 @@ def env_room(seed=1, t=0.0):
 
 def env_classroom(seed=1, t=0.0):
     look, out = env_room(seed, t)
-    out += MD.M(MD.build("whiteboard"), (-1.5, 1.1, -5.3), (0, 0, 0), 1.6)
+    out += M(MD.build("whiteboard"), (-1.5, 1.1, -5.3), (0, 0, 0), 1.6)
     for x in (-4.5, 4.5):
-        out += MD.M(MD.build("desk"), (x, 0, -1.8), (0, 0, 0), 0.9)
+        out += M(MD.build("desk"), (x, 0, -1.8), (0, 0, 0), 0.9)
     return look, out
 
 
@@ -329,10 +341,10 @@ def env_lab(seed=1, t=0.0):
     look, out = env_room(seed, t)
     look.floor, look.floor_edge = "#dee2e6", "#ced4da"
     for x in (-4.4, 4.4):
-        out += MD.M(MD.build("desk"), (x, 0, -3.5), (0, 0, 0), 1.2)
-    out += MD.M(MD.build("flask", t), (-4.6, 0.97, -3.5), (0, 0, 0), 0.5)
-    out += MD.M(MD.build("microscope"), (4.2, 0.97, -3.5), (0, -20, 0), 0.7)
-    out += MD.M(MD.build("bottle"), (-3.9, 0.97, -3.3), (0, 0, 0), 0.4)
+        out += M(MD.build("desk"), (x, 0, -3.5), (0, 0, 0), 1.2)
+    out += M(MD.build("flask", t), (-4.6, 0.97, -3.5), (0, 0, 0), 0.5)
+    out += M(MD.build("microscope"), (4.2, 0.97, -3.5), (0, -20, 0), 0.7)
+    out += M(MD.build("bottle"), (-3.9, 0.97, -3.3), (0, 0, 0), 0.4)
     return look, out
 
 
@@ -340,9 +352,9 @@ def env_office(seed=1, t=0.0):
     look, out = env_room(seed, t)
     look.floor, look.floor_edge = "#adb5bd", "#9aa1a9"
     for x in (-4.4, 4.4):
-        out += MD.M(MD.build("desk"), (x, 0, -3.3), (0, 0, 0), 1.2)
-        out += MD.M(MD.build("computer"), (x, 0.97, -3.5), (0, 0, 0), 0.5)
-    out += MD.M(MD.build("server", t), (-6.5, 0, -4.5), (0, 30, 0), 1.0)
+        out += M(MD.build("desk"), (x, 0, -3.3), (0, 0, 0), 1.2)
+        out += M(MD.build("computer"), (x, 0.97, -3.5), (0, 0, 0), 0.5)
+    out += M(MD.build("server", t), (-6.5, 0, -4.5), (0, 30, 0), 1.0)
     return look, out
 
 
@@ -352,15 +364,15 @@ def env_savanna(seed=1, t=0.0):
     out = _grass_tufts(rng, 200, 1, 11, "#bc8a5f")
     for x, z in _ring_positions(rng, 6, 6, 13, back_only=True):
         tr = MD.build("tree", 0, "#6a994e")
-        out += MD.M(tr, (x, 0, z), (0, 0, 0), (1.8, 1.2, 1.8))
-    out += MD.M(MD.build("elephant", t), (-5, 0, -7), (0, 40, 0), 1.2)
+        out += M(tr, (x, 0, z), (0, 0, 0), (1.8, 1.2, 1.8))
+    out += M(MD.build("elephant", t), (-5, 0, -7), (0, 40, 0), 1.2)
     return look, out
 
 
 def env_history(seed=1, t=0.0):
     look, out = env_grass(seed, t)
-    out += MD.M(MD.build("temple"), (4.0, 0, -8), (0, -20, 0), 2.0)
-    out += MD.M(MD.build("castle", t), (-5.5, 0, -10), (0, 25, 0), 2.0)
+    out += M(MD.build("temple"), (4.0, 0, -8), (0, -20, 0), 2.0)
+    out += M(MD.build("castle", t), (-5.5, 0, -10), (0, 25, 0), 2.0)
     return look, out
 
 

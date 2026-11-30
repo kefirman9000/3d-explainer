@@ -696,7 +696,8 @@ def photo_layout(spec, ph, s, k=0):
     credit = ph.get("_credit", "") if s.get("credits_on_screen", True) else ""
     kind = (spec or {}).get("type", "world")
     framed_ok = kind in ("world", "compare", "title") and len((spec or {}).get("objects") or []) <= 3
-    if style == "full" or not framed_ok or (style == "mixed" and k % 2 == 1):
+    # mixed: mostly full screen; now and then (every 4th picture) on an easel inside the 3D scene
+    if style == "full" or not framed_ok or (style == "mixed" and k % 4 != 1):
         return spec, ph["_path"], credit
     try:
         with Image.open(ph["_path"]) as im:

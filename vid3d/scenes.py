@@ -106,6 +106,8 @@ class Obj:
         self.target = None      # another Obj (walk_to, point_at, talk, look_at)
         self.act_at = None      # when a timed action starts (launch, explode, drive...)
         self.pose = None        # people: pose for this frame (set by the scene)
+        self.group = None       # objects in one group move together when the layout is tidied
+        self.radius = 0.5       # footprint on the floor (set by the layout)
         self._static = None
         self._checked = False
 
@@ -160,6 +162,11 @@ class Scene:
         ph = self.spec.get("_photo")
         if isinstance(ph, dict) and ph.get("path") and self.kind in ("world", "compare", "title"):
             self._add_photo(ph)
+        if self.kind in ("world", "compare", "title", "big_number") and getattr(self, "_raw_env", None):
+            for o in self.objs:
+                if not getattr(o, "radius", None) or o.radius == 0.5:
+                    o.radius = self._footprint(o)
+            self.env_meshes = self._group(self._clear_scenery(self._raw_env))
         if self.cam_mode not in CAMERAS:
             self.cam_mode = random.Random(seed * 7 + len(str(spec))).choice(["orbit", "push", "rise", "pan", "orbit"])
         if not self.fixed_target:
@@ -193,6 +200,7 @@ class Scene:
     def _set_env(self, name):
         self.env_name = envs.resolve(name)
         self.look, meshes = envs.build(self.env_name, self.seed + 1, 0.0)
+        self._raw_env = meshes
         self.env_meshes = self._group(meshes)
         self.env_animated = self.env_name in envs.ANIMATED
         self._env_cache = (None, None)
@@ -211,7 +219,7 @@ class Scene:
         q = round(t * 12) / 12
         if self._env_cache[0] != q:
             _, meshes = envs.build(self.env_name, self.seed + 1, q)
-            self._env_cache = (q, self._group(meshes))
+            self._env_cache = (q, self._group(self._clear_scenery(meshes)))
         return self._env_cache[1]
 
     def _stagger(self, i, n, start=0.25, span=None):
@@ -245,8 +253,8 @@ class Scene:
         aspect = float(np.clip(ph.get("aspect", 1.5), 0.6, 2.0))
         h = 2.2 if aspect < 1.4 else 1.9
         w = h * aspect
-        xs = [float(o.pos[0]) for o in self.objs if o.focus] or [0.0]
-        x = max(xs) + 1.4 + w / 2
+        xs = [float(o.pos[0]) + o.radius for o in self.objs if o.focus and o.pos[1] < 0.6] or [0.0]
+        x = max(xs) + 0.6 + w / 2
         pos = np.array([x, 1.15 + h / 2, 0.6], np.float32)
         rot = (0.0, -18.0, 0.0)
         frame = rounded_box(w + 0.22, h + 0.22, 0.08, 0.03, 2, "#fbfbf8", center_y=True, shine=0.2)
@@ -283,6 +291,133 @@ class Scene:
         local = np.array([(-w, h, 0.045), (w, h, 0.045), (w, -h, 0.045), (-w, -h, 0.045)], np.float32) * k
         R = rot_matrix(p["rot"])
         return local @ R.T + p["pos"], k
+
+    # ------------------------------------------------------------ layout: nothing overlaps
+    def _footprint(self, o):
+        """Radius of the object's shadow on the floor (from its real shape, size and rotation)."""
+        try:
+            ms = [m for m in self._obj_meshes(o, self.dur * 0.9 if o.meshes_fn else 0.0, full=True, still=True)
+                  if len(m.v)]
+        except Exception:
+            ms = []
+        if not ms:
+            return 0.4
+        V = np.concatenate([m.v for m in ms])
+        lo, hi = V.min(axis=0), V.max(axis=0)
+        hx, hz = (hi[0] - lo[0]) / 2, (hi[2] - lo[2]) / 2
+        cx, cz = (hi[0] + lo[0]) / 2 - o.pos[0], (hi[2] + lo[2]) / 2 - o.pos[2]
+        o._fp_off = np.array([cx, 0, cz], np.float32)
+        o.height = float(hi[1] - max(0.0, lo[1]))
+        return float(max(0.25, math.sqrt(hx * hx + hz * hz) * 0.78))
+
+    def _tidy_layout(self, iters=80, gap=0.35):
+        """Push apart things standing on the floor until none overlap (the first thing moves least).
+        Things that move across the scene (drive, fly, walk) are left where they are."""
+        movers = ("drive", "fly", "walk", "run", "orbit", "launch")
+        ground = [o for o in self.objs if o.pos[1] < 0.6 and o.action not in movers]
+        for o in self.objs:
+            o.radius = self._footprint(o)
+        # groups: one radius for the whole group, moved together
+        groups = {}
+        for i, o in enumerate(ground):
+            groups.setdefault(o.group or id(o), []).append(o)
+        G = list(groups.values())
+        if len(G) < 2:
+            return
+        pos = np.array([[g[0].pos[0] + getattr(g[0], "_fp_off", np.zeros(3))[0],
+                         g[0].pos[2] + getattr(g[0], "_fp_off", np.zeros(3))[2]] for g in G], np.float64)
+        rad = np.array([max(o.radius for o in g) for g in G], np.float64)
+        start = pos.copy()
+        weight = np.array([0.25 if k == 0 else 1.0 for k in range(len(G))])
+        for _ in range(iters):
+            moved = False
+            for i in range(len(G)):
+                for j in range(i + 1, len(G)):
+                    d = pos[j] - pos[i]
+                    dist = float(np.hypot(*d))
+                    need = rad[i] + rad[j] + gap
+                    if dist < need:
+                        if dist < 1e-4:
+                            d = np.array([1.0 if j % 2 else -1.0, 0.0])
+                            dist = 1.0
+                        push = (need - dist) * d / dist
+                        wi, wj = weight[i], weight[j]
+                        pos[i] -= push * wi / (wi + wj)
+                        pos[j] += push * wj / (wi + wj)
+                        moved = True
+            # line of sight (seen from the camera): something standing behind another thing slides sideways
+            # until it shows, unless it's much taller and pokes out above anyway
+            az = math.radians(self.base_azim)
+            right = np.array([math.cos(az), -math.sin(az)])
+            toward = np.array([math.sin(az), math.cos(az)])
+            hts = [max(getattr(o, "height", 1.0) for o in g) for g in G]
+            for i in range(len(G)):
+                for j in range(len(G)):
+                    if i == j:
+                        continue
+                    d = pos[j] - pos[i]
+                    behind = -float(d @ toward)       # > 0: j is further from the camera than i
+                    side = float(d @ right)
+                    need = (rad[i] + rad[j]) * 0.95 + 0.2
+                    if 0.2 < behind < 7.0 and abs(side) < need and hts[j] < hts[i] * 1.5 + 0.4:
+                        sgn = 1.0 if side > 0 or (side == 0 and j % 2) else -1.0
+                        step = min(0.3, need - abs(side) + 0.02)
+                        pos[j] += right * sgn * step * (1.0 if j else 0.35)
+                        moved = True
+            pos[:, 1] = np.clip(pos[:, 1], -8.0, 2.4)  # never right in front of the camera
+            if not moved:
+                break
+        for k, g in enumerate(G):
+            delta = pos[k] - start[k]
+            if abs(delta[0]) + abs(delta[1]) < 1e-4:
+                continue
+            for o in g:
+                o.pos = o.pos + np.array([delta[0], 0, delta[1]], np.float32)
+
+    def _clear_scenery(self, meshes):
+        """Remove trees, rocks, flowers, buildings and the like that would stand in (or right in front of) the
+        scene's objects. Each piece of scenery is kept or removed whole."""
+        zones = [(float(o.pos[0]), float(o.pos[2]), o.radius + 0.45) for o in self.objs
+                 if o.pos[1] < 0.6 and o.action not in ("fly", "orbit")]
+        for o in self.objs:  # keep the paths of things that cross the scene clear too
+            if o.action in ("drive", "walk", "run", "walk_to"):
+                for x in np.linspace(-5, 5, 11):
+                    zones.append((float(o.pos[0] + x * (0.5 if o.action != "drive" else 1.0)), float(o.pos[2]),
+                                  o.radius + 0.3))
+        if getattr(self, "photo", None):
+            p = self.photo["pos"]
+            zones.append((float(p[0]), float(p[2]), self.photo["w"] / 2 + 0.6))
+        if not zones:
+            return meshes
+        # what's in front of the main objects (between them and the camera) is cleared too
+        front = [(zx, zz + 1.6, zr) for zx, zz, zr in zones]
+        items, order = {}, []
+        for m in meshes:
+            if not len(m.v):
+                continue
+            key = m.tag if str(m.tag).startswith("scenery") else id(m)
+            if key not in items:
+                items[key] = []
+                order.append(key)
+            items[key].append(m)
+        out = []
+        for key in order:
+            ms = items[key]
+            lo = np.min([m.v.min(axis=0) for m in ms], axis=0)
+            hi = np.max([m.v.max(axis=0) for m in ms], axis=0)
+            size = hi - lo
+            scenery = str(key).startswith("scenery")
+            if not scenery:
+                big = max(size[0], size[2]) > 3.5 or size[1] > 5.5  # ground, terrain, walls, grass beds: keep
+                if big or lo[1] > 0.5:
+                    out += ms
+                    continue
+            cx, cz = (lo[0] + hi[0]) / 2, (lo[2] + hi[2]) / 2
+            r = max(size[0], size[2]) / 2 * 0.85
+            hit = any((cx - zx) ** 2 + (cz - zz) ** 2 < (zr + r) ** 2 for zx, zz, zr in zones + front)
+            if not hit:
+                out += ms
+        return out
 
     # ------------------------------------------------------------ per-object motion
     def _obj_meshes(self, o, t, full=False, still=False):
@@ -345,7 +480,8 @@ class Scene:
             if a == "walk_to":
                 d0 = tgt - o.pos
                 dist0 = float(np.linalg.norm(d0[[0, 2]]))
-                stop = tgt - d0 / max(dist0, 1e-6) * min(1.0, dist0 * 0.5)
+                keep = (o.target.radius if o.target is not None else 0.4) + o.radius * 0.6 + 0.15
+                stop = tgt - d0 / max(dist0, 1e-6) * min(keep, dist0 * 0.8)
                 travel = float(np.linalg.norm((stop - o.pos)[[0, 2]]))
                 T = float(np.clip(travel / 1.3, 0.8, max(1.0, d * 0.6)))
                 t0 = start + 0.3
@@ -564,6 +700,7 @@ class Scene:
                 self.effects.append((eff, lambda t: (0.0, 0.0, 0.0), at, len(self.effects) + 3, 1.0))
         if not self.objs:
             self.objs.append(Obj("lightbulb", (0, 0, 0), 0, 1.0, "spin"))
+        self._tidy_layout()
         self._set_env(self.spec.get("env") or "studio")
 
     def _text_fn(self, text, color=None):
@@ -649,9 +786,53 @@ class Scene:
         for i, c in enumerate(cuts):
             seen = [o for o in focus if o.appear <= c + 1.0]
             subject = max(seen, key=lambda o: o.appear) if seen else focus[0]
-            shots.append((c, {"kind": kinds[i % 2], "subject": subject, "side": rng.choice([-1, 1]),
-                              "mode": rng.choice(["push", "orbit", "rise", "pull"])}))
+            shot = {"kind": kinds[i % 2], "subject": subject, "side": rng.choice([-1, 1]),
+                    "mode": rng.choice(["push", "orbit", "rise", "pull"])}
+            shot["az"] = self._clear_angle(shot, c)
+            shots.append((c, shot))
         return shots
+
+    def _clear_angle(self, shot, t):
+        """A camera angle for this shot from which nothing stands between the camera and what it shows."""
+        subj = shot["subject"]
+        if shot["kind"] == "close":
+            self._obj_meshes(subj, t + 1.0, full=True)          # where it is during the shot
+            sp = getattr(subj, "_last_pos", subj.pos)
+            tgt = np.array([sp[0], sp[2]])
+            h = max(getattr(subj, "height", 1.2), subj.radius * 1.4, 0.6)
+            dist = float(np.clip(h * 2.4 + 1.2, 2.2, self.dist * 0.75))
+            base = [shot["side"] * a for a in (25, 40, 10, 55)] + [-shot["side"] * a for a in (25, 40, 10, 55)]
+            base = [self.base_azim + a for a in base]
+        else:
+            tgt = np.array([self.target[0], self.target[2]])
+            dist = self.dist
+            base = [self.base_azim + shot["side"] * a for a in (43, 30, 55)] + \
+                   [self.base_azim - shot["side"] * a for a in (43, 30, 55)]
+        others = [o for o in self.objs if o is not subj and o.pos[1] < 0.6 and o.action not in
+                  ("fly", "drive", "orbit") and (o.meshes_fn is None or o.model == "text")]
+        best, best_hits = base[0], 1e9
+        for az in base:
+            a = math.radians(az)
+            eye = tgt + dist * np.array([math.sin(a), math.cos(a)])
+            hits = 0.0
+            view = tgt - eye
+            vlen = float(np.linalg.norm(view)) + 1e-9
+            for o in others:
+                p = np.array([o.pos[0], o.pos[2]])
+                to = p - eye
+                along = float(np.dot(to, view)) / vlen
+                if along <= 0.3 or along >= vlen + o.radius * 0.5:
+                    continue  # behind the camera, or behind what we're looking at
+                ang = math.degrees(math.acos(float(np.clip(np.dot(to, view) / (np.linalg.norm(to) * vlen + 1e-9),
+                                                           -1, 1))))
+                half = math.degrees(math.atan2(o.radius + (1.5 if o.action == "launch" else 0.2), along))
+                if ang < half + 16 and (shot["kind"] != "close" or getattr(o, "height", 1) > 0.4):
+                    hits += 1 + getattr(o, "height", 1)
+            if hits < best_hits:
+                best, best_hits = az, hits
+            if hits == 0:
+                break
+        return best
 
     def _shot_camera(self, shot, t, t0, t1):
         k = ease((t - t0) / max(0.5, t1 - t0))
@@ -668,10 +849,10 @@ class Scene:
             h = float(max(hi[1] - lo[1], (hi[0] - lo[0]) * 0.7, 0.6))
             tg = np.array([c[0], lo[1] + h * 0.55, c[2]], np.float32)
             dist = float(np.clip(h * 2.4 + 1.2, 2.2, self.dist * 0.75))
-            az = self.base_azim + shot["side"] * (18 + 14 * k)
+            az = shot.get("az", self.base_azim + shot["side"] * 25) + shot["side"] * 8 * (k - 0.5)
             return Camera.orbit(tg, dist * (1.05 - 0.08 * k), az, 8 + 6 * k, 36)
         tg = self.target.copy()
-        az = self.base_azim + shot["side"] * (38 + 10 * k)
+        az = shot.get("az", self.base_azim + shot["side"] * 43) + shot["side"] * 10 * (k - 0.5)
         el = {"rise": 6 + 22 * k, "push": 18, "orbit": 14, "pull": 12}[shot["mode"]]
         dist = self.dist * {"push": 1.05 - 0.15 * k, "pull": 0.9 + 0.15 * k}.get(shot["mode"], 1.0)
         return Camera.orbit(tg, dist, az, el, 38)
@@ -1116,22 +1297,34 @@ class Scene:
                                                                                             {"model": "bus"}]
         n = len(items)
         sizes = [float(np.clip(_num(it.get("size", 1), 1), 0.15, 3.5)) for it in items]
-        xs = []
-        x = 0.0
-        for i, s in enumerate(sizes):
-            w = max(1.6, 1.5 * s)
-            xs.append(x + w / 2)
-            x += w + 0.6
-        off = x / 2
+        names = [MD.resolve_any(it.get("model") or "") or "cube" for it in items]
+        # real widths of each model at its size, so nothing overlaps
+        widths = []
+        for name, sz in zip(names, sizes):
+            try:
+                ms = MD.build(name, 0.0)
+                lo = np.min([m.v.min(axis=0) for m in ms if len(m.v)], axis=0)
+                hi = np.max([m.v.max(axis=0) for m in ms if len(m.v)], axis=0)
+                widths.append(float(max(hi[0] - lo[0], (hi[2] - lo[2]) * 0.8)) * sz)
+            except Exception:
+                widths.append(1.5 * sz)
+        peds = [max(0.8, w * 0.55) for w in widths]
+        spans = [max(w, p * 2) for w, p in zip(widths, peds)]
+        gap = 0.7
+        total = sum(spans) + gap * (n - 1)
+        x = -total / 2
         for i, it in enumerate(items):
-            px = xs[i] - off
+            px = x + spans[i] / 2
+            x += spans[i] + gap
             col = PALETTE[i % 10]
-            ped = cylinder(max(0.8, 0.8 * sizes[i]), 0.2, 32, mix(col, "#fff", 0.6))
-            st = self._stagger(i, n, 0.2, 1.0)
-            self.objs.append(Obj("cube", (px, 0, 0), 0, 1.0, appear=st, meshes_fn=lambda t, p=ped: [p]))
-            name = MD.resolve(it.get("model") or "") or "cube"
-            self.objs.append(Obj(name, (px, 0.2, 0), 0, sizes[i], it.get("action", "turn"), st + 0.1,
-                                 it.get("label", ""), it.get("color")))
+            ped = cylinder(peds[i], 0.2, 32, mix(col, "#fff", 0.6))
+            st = self.cue(it.get("label", ""), it.get("model", ""), default=self._stagger(i, n, 0.2, 1.0)) if i \
+                else 0.2
+            o1 = Obj("cube", (px, 0, 0), 0, 1.0, appear=st, meshes_fn=lambda t, p=ped: [p])
+            o2 = Obj(names[i], (px, 0.2, 0), 0, sizes[i], it.get("action", "turn"), st + 0.1, it.get("label", ""),
+                     it.get("color"))
+            o1.group = o2.group = f"item{i}"
+            self.objs += [o1, o2]
         self.base_elev = 12
 
     def _build_big_number(self):

@@ -28,8 +28,8 @@ SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")
 PROJECTS = os.path.join(APP_DIR, "projects")
 OUTPUT = os.path.join(APP_DIR, "output")
 SAMPLE = os.path.join(APP_DIR, "examples", "sample_project.json")
-PIC_STYLES = {"mixed": "Mixed: full screen + in the 3D scene", "full": "Full screen (slow zoom)",
-              "framed": "In the 3D scene (on an easel)"}
+PIC_STYLES = {"mixed": "Mostly full screen, now and then on an easel", "full": "Full screen only (slow zoom)",
+              "framed": "On an easel in the 3D scene"}
 TONES = ["friendly, clear, a little funny", "calm and documentary", "energetic YouTuber", "serious and factual",
          "storytelling, dramatic", "simple, for kids"]
 LENGTHS = ["Short (under 60 s)", "3 minutes", "5 minutes", "8 minutes", "10 minutes", "15 minutes", "20 minutes",
