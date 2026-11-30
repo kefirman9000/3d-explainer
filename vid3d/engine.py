@@ -790,6 +790,17 @@ def ease_out(t):
     return 1 - (1 - t) ** 3
 
 
+def ease_travel(t, a=0.22):
+    """0..1 for things that travel: speeds up over the first `a`, cruises, slows down over the last `a`."""
+    t = min(1.0, max(0.0, t))
+    v = 1.0 / (1.0 - a)
+    if t < a:
+        return v * t * t / (2 * a)
+    if t > 1 - a:
+        return 1.0 - v * (1 - t) ** 2 / (2 * a)
+    return v * (t - a / 2)
+
+
 def ease_back(t, s=1.4):
     """Overshoots a little, then settles: things pop in."""
     t = min(1.0, max(0.0, t))

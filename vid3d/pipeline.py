@@ -29,6 +29,7 @@ DEFAULTS = {
     "sfx": "subtle", "burn_subtitles": False, "watermark": "",
     "make_thumbnail": True, "make_shorts": True, "shorts_count": 3,
     "depth_of_field": True,   # close-ups: the subject sharp, the background softly blurred
+    "motion_blur": True,      # fast movement blurs like a real camera (graphics card only; slower to render)
     "variety": True,          # no two scenes in a row look alike: new camera moves, or a real picture instead
     "pictures": "some",       # off | some (the writer's picks + the Wikipedia article's) | lots (plain slides too)
     "picture_style": "mixed",  # mixed | framed (on an easel in the 3D scene) | full (whole screen, slow zoom)
@@ -212,7 +213,7 @@ def render_segment(job):
                     t = i / fps
                     img = render_frame(sc, t, W, H, job["slide"], job["theme"], job["ss"], words, job.get("watermark", ""),
                                        True, job.get("fade_in", 0), job.get("fade_out", 0), job.get("trans_in"),
-                                       job.get("trans_out"))
+                                       job.get("trans_out"), 0.5 / fps if job.get("motion_blur") else 0.0)
                     p.stdin.write(img.tobytes())
             p.stdin.close()
             err = p.stderr.read().decode("utf-8", "replace")
@@ -565,6 +566,7 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
         spec["_cues"] = cues_for(sl["narration"], st, en)
         spec["_cuts"] = bool(s.get("camera_cuts", True))
         spec["_dof"] = bool(s.get("depth_of_field", True))
+        spec["_mb"] = bool(s.get("motion_blur", True))
         tr_in, tr_out = transition_pair(slides, i, s.get("transitions", "whip"))
         image, credit = images.get(i), ""
         ph = sl.get("photo") or {}
@@ -580,6 +582,7 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
                      "out": os.path.join(cache, f"seg_{key}.mp4"), "encoder": enc, "seed": i, "words": words,
                      "watermark": s.get("watermark", ""), "image": image, "credit": credit,
                      "renderer": renderer, "trans_in": tr_in, "trans_out": tr_out, "pic_caption": pic_caption,
+                     "motion_blur": spec["_mb"],
                      "fade_in": s["fade"] if i == 0 else 0, "fade_out": s["fade"] if i == len(slides) - 1 else 0})
     todo = [j for j in jobs if not (os.path.isfile(j["out"]) and os.path.getsize(j["out"]) > 1000)]
     workers = int(s.get("workers") or 0) or max(1, min(5 if renderer == "gpu" else (8 if enc == "nvenc" else 12),
@@ -1002,13 +1005,14 @@ def make_shorts(project, slides, voices, durs, spans, s, out_dir, cache, enc, fp
             spec["_cues"] = cues_for(sl["narration"], st, en)
             spec["_cuts"] = bool(s.get("camera_cuts", True))
             spec["_dof"] = bool(s.get("depth_of_field", True))
+            spec["_mb"] = bool(s.get("motion_blur", True))
             tr_in = {"kind": "whip", "dur": 0.28, "dir": 1 if i % 2 else -1} if i > a else None
             tr_out = {"kind": "whip", "dur": 0.28, "dir": -1 if i % 2 else 1} if i < b - 1 else None
             key = _h(spec, sub, durs[i], W, H, fps, ss, theme, words, "short", enc, tr_in, tr_out,
                      s.get("renderer"), "v2")
             jobs.append({"spec": spec, "slide": sub, "dur": durs[i], "W": W, "H": H, "fps": fps,
                          "renderer": check_renderer.last if hasattr(check_renderer, "last") else "auto",
-                         "trans_in": tr_in, "trans_out": tr_out,
+                         "trans_in": tr_in, "trans_out": tr_out, "motion_blur": spec["_mb"],
                          "ss": ss, "theme": theme, "out": os.path.join(cache, f"sseg_{key}.mp4"), "encoder": enc,
                          "seed": i, "words": words, "watermark": s.get("watermark", ""),
                          "fade_in": 0, "fade_out": 0.25 if i == b - 1 else 0})

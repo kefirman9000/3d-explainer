@@ -19,7 +19,7 @@ import numpy as np
 
 from . import envs, models as MD
 from .engine import (Camera, Look, merge, box, rounded_box, cylinder, disc, extrude, ico_sphere, uv_sphere, tube, cone,
-                     lathe, rgb, mix, ease, ease_out, ease_back, rot_matrix)
+                     lathe, rgb, mix, ease, ease_out, ease_back, ease_travel, rot_matrix)
 from .earth import earth_mesh, find_place, point_on_globe
 
 PALETTE = MD.PALETTE
@@ -44,6 +44,63 @@ SIDEWAYS = {"car", "truck", "bus", "train", "police_car", "bicycle", "dog", "cat
             "whale", "dinosaur", "elephant", "helicopter", "ship"}
 FLYERS = {"plane", "bird", "helicopter", "comet", "satellite", "rocket"}
 CAMERAS = ["orbit", "push", "rise", "pan", "still", "fly", "low", "top", "pull"]
+
+# how things arrive: heavy things drop in and bounce, buildings and plants grow out of the floor, flat things
+# (signs, screens, icons) flip round, people and animals hop in, flying things swoop in, the rest pop
+ENTRANCES = {
+    "drop": {"car", "truck", "bus", "train", "police_car", "rock", "cube", "coins", "coin", "money", "money_bag",
+             "barrel", "dice", "chess", "battery", "magnet", "crystal", "trophy", "anchor", "bottle", "book",
+             "bench", "desk", "computer", "server", "chip", "robot", "lander", "tent", "solar_panel", "key", "lock",
+             "bitcoin", "pill", "tooth", "hourglass", "clock", "telescope", "microscope", "flask", "bicycle"},
+    "rise": {"house", "building", "skyscraper", "factory", "castle", "temple", "pyramid", "pyramids", "lighthouse",
+             "bridge", "school", "hospital", "tree", "pine", "palm", "cactus", "mountain", "volcano", "iron_tower",
+             "church", "barn", "windmill", "wind_turbine", "streetlamp", "traffic_light", "flower", "bush", "grass",
+             "fence", "crater", "island"},
+    "flip": {"signpost", "flag", "tv", "whiteboard", "laptop", "phone", "checkmark", "cross", "warning",
+             "question", "exclamation", "shield", "target", "heart", "star", "text", "arrow", "arrow_up",
+             "arrow_down", "bar_chart", "pie_chart"},
+    "hop": {"dog", "cat", "cow", "horse", "penguin", "elephant", "dinosaur", "crowd", "people", "person"},
+    "swoop": {"plane", "bird", "helicopter", "comet", "satellite", "cloud", "rain", "lightning", "snowflake"},
+}
+ENTRANCE_TIME = {"pop": 0.45, "drop": 0.75, "rise": 0.65, "flip": 0.6, "hop": 0.55, "swoop": 0.85}
+
+
+def entrance_for(model, pos=(0, 0, 0)):
+    m = str(model or "")
+    if m.startswith("icon:"):
+        return "flip"
+    if m in MD.PEOPLE_STYLE:
+        return "hop"
+    if float(pos[1]) > 1.6:
+        return "swoop"
+    for k, names in ENTRANCES.items():
+        if m in names:
+            return k
+    return "pop"
+
+
+GLIDE = 1.1  # seconds a camera glide between two shots takes
+
+
+def _blend_cameras(a, b, k):
+    """In between two orbit-style cameras: target, distance and angles blend (the camera swings round, it
+    doesn't cut through things)."""
+    da, db = a.eye - a.target, b.eye - b.target
+    ra, rb = float(np.linalg.norm(da)), float(np.linalg.norm(db))
+    aza, azb = math.degrees(math.atan2(da[0], da[2])), math.degrees(math.atan2(db[0], db[2]))
+    ela, elb = math.degrees(math.asin(np.clip(da[1] / ra, -1, 1))), math.degrees(math.asin(np.clip(db[1] / rb, -1, 1)))
+    daz = (azb - aza + 180) % 360 - 180
+    tg = a.target + (b.target - a.target) * k
+    return Camera.orbit(tg, ra + (rb - ra) * k, aza + daz * k, ela + (elb - ela) * k, a.fov + (b.fov - a.fov) * k)
+
+
+def _drop(k, height=2.6):
+    """(height above the floor, squash 0-1) for something falling, landing and bouncing once."""
+    if k < 0.45:
+        return height * (1 - (k / 0.45) ** 2), 0.0
+    u = k - 0.45
+    hop = 0.16 * height * max(0.0, math.sin(math.pi * u / 0.3)) if u < 0.3 else 0.0
+    return hop, math.sin(u * 22) * math.exp(-u * 9)
 
 TYPES = {
     "world": "env + objects placed by 'where' (any mix of the 150+ models)",
@@ -97,6 +154,12 @@ def fmt_value(v, unit=""):
     return f"{s} {unit}".strip()
 
 
+def _counted(v, k):
+    """v scaled by k, rounded like v (whole numbers stay whole while counting)."""
+    x = v * k
+    return round(x) if abs(v - round(v)) < 1e-9 else round(x, 1)
+
+
 class Obj:
     def __init__(self, model, pos=(0, 0, 0), rot=0.0, scale=1.0, action="none", appear=0.0, label="", color=None,
                  shadow=True, focus=True, meshes_fn=None, pop=True):
@@ -110,6 +173,9 @@ class Obj:
         self.radius = 0.5       # footprint on the floor (set by the layout)
         self._static = None
         self._checked = False
+        self.entrance = entrance_for(model, pos)
+        self.phase = (sum(map(ord, str(model))) % 628) / 100.0 + float(pos[0])   # idle motion out of step
+        self.side = -1.0 if float(pos[0]) > 0 else 1.0                          # swoop in from the outside
 
     def base_meshes(self, t):
         if self.meshes_fn:
@@ -215,14 +281,37 @@ class Scene:
             groups.setdefault(k, []).append(m)
         return [merge(g) for g in groups.values()]
 
+    ENV_HZ = 12  # animated places are built 12 times a second and blended in between (smooth at any fps)
+
+    def _env_key(self, q):
+        cache = self.__dict__.setdefault("_env_keys", {})
+        if q not in cache:
+            if len(cache) > 4:
+                for k in sorted(cache, key=lambda x: abs(x - q))[3:]:
+                    del cache[k]
+            _, meshes = envs.build(self.env_name, self.seed + 1, q)
+            cache[q] = self._group(self._clear_scenery(meshes))
+        return cache[q]
+
     def _env_at(self, t):
         if not self.env_animated:
             return self.env_meshes
-        q = round(t * 12) / 12
-        if self._env_cache[0] != q:
-            _, meshes = envs.build(self.env_name, self.seed + 1, q)
-            self._env_cache = (q, self._group(self._clear_scenery(meshes)))
-        return self._env_cache[1]
+        step = 1.0 / self.ENV_HZ
+        i = math.floor(max(0.0, t) / step + 1e-6)
+        q0, q1 = round(i * step, 6), round((i + 1) * step, 6)
+        a = (max(0.0, t) - q0) / step
+        g0 = self._env_key(q0)
+        if a < 1e-3:
+            return g0
+        g1 = self._env_key(q1)
+        if len(g0) != len(g1) or any(m0.v.shape != m1.v.shape or m0.f.shape != m1.f.shape for m0, m1 in zip(g0, g1)):
+            return g0 if a < 0.5 else g1
+        out = []
+        for m0, m1 in zip(g0, g1):
+            m = copy.copy(m0)
+            m.v = m0.v + (m1.v - m0.v) * np.float32(a)
+            out.append(m)
+        return out
 
     def _stagger(self, i, n, start=0.25, span=None):
         span = min(self.dur * 0.35, 2.4) if span is None else span
@@ -376,6 +465,21 @@ class Scene:
             for o in g:
                 o.pos = o.pos + np.array([delta[0], 0, delta[1]], np.float32)
 
+    def _clear_lanes(self):
+        """Things that cross the scene (cars driving, people walking or running by) use a lane in front of
+        everything standing still, so they never pass through it."""
+        crossers = [o for o in self.objs if o.action in ("drive", "walk", "run") and o.pos[1] < 0.6]
+        still = [o for o in self.objs if o.pos[1] < 0.6 and o.action not in ("drive", "walk", "run", "fly", "orbit")
+                 and o.focus]
+        for c in crossers:
+            span = {"drive": 9.0, "walk": 2.4, "run": 5.0}[c.action]
+            x0, x1 = c.pos[0] - span / 2 - c.radius, c.pos[0] + span / 2 + c.radius
+            hit = [o for o in still if x0 - o.radius < o.pos[0] < x1 + o.radius and
+                   abs(o.pos[2] - c.pos[2]) < o.radius + c.radius + 0.25]
+            if hit:
+                c.pos = c.pos.copy()
+                c.pos[2] = min(3.2, max(o.pos[2] + o.radius for o in hit) + c.radius + 0.45)
+
     def _clear_scenery(self, meshes):
         """Remove trees, rocks, flowers, buildings and the like that would stand in (or right in front of) the
         scene's objects. Each piece of scenery is kept or removed whole."""
@@ -445,13 +549,13 @@ class Scene:
         elif a == "shake":
             rot[2] += 6 * math.sin(t * 25) * max(0, math.sin(t * 2))
         elif a in ("drive", "walk", "run"):
-            k = max(0.0, t - start) / max(0.5, d - start)
+            k = ease_travel(max(0.0, t - start) / max(0.5, d - start), 0.2 if a == "drive" else 0.15)
             span = {"drive": 9.0, "walk": 2.4, "run": 5.0}[a]
             pos[0] = o.pos[0] - span / 2 + span * k
             rot[1] = 0.0 if o.model in SIDEWAYS else 90.0
             o.pose = "walk" if a == "walk" else "run"
         elif a == "fly":
-            k = max(0.0, t - start) / max(0.5, d - start)
+            k = ease_travel(max(0.0, t - start) / max(0.5, d - start), 0.1)
             pos[0] = -7 + 14 * k
             pos[1] = max(o.pos[1], 2.2) + 0.3 * math.sin(t * 1.5)
             rot[1] = 0.0 if (o.model in SIDEWAYS or o.model == "plane") else 90.0
@@ -502,12 +606,21 @@ class Scene:
             if abs(dv[0]) + abs(dv[2]) > 1e-3:
                 ang = math.degrees(math.atan2(float(dv[0]), float(dv[2])))
                 rot[1] = ang - 90.0 if o.model in SIDEWAYS else ang
-        if o.pop and not full and a not in ("fall",):
-            k = ease_back(min(1.0, lt / 0.45))
-            if k < 0.999:
-                sc = tuple(np.array(sc if np.ndim(sc) else (sc, sc, sc)) * max(0.001, k))
+        sc = np.array(sc if np.ndim(sc) else (sc, sc, sc), np.float32)
+        if o.pop and not full and a not in ("fall", "launch") and lt < ENTRANCE_TIME.get(o.entrance, 0.45):
+            pos, rot, sc = self._entrance(o, lt, pos, rot, sc)
+        elif not full and not still and a == "none" and o.focus:
+            # idle: nothing is ever perfectly still (people breathe and shift, things turn a touch)
+            ph = o.phase
+            if o.model in MD.PEOPLE_STYLE and o.pose is None:
+                sc = sc * np.array([1.0, 1.0 + 0.012 * math.sin(t * 1.8 + ph), 1.0], np.float32)
+                rot[1] += 3.0 * math.sin(t * 0.45 + ph)
+                rot[2] += 0.8 * math.sin(t * 0.9 + ph)
+            elif o.meshes_fn is None:
+                rot[1] += 4.0 * math.sin(t * 0.35 + ph)
         base = o.base_meshes(max(0.0, t))
         out = []
+        sc = tuple(float(x) for x in np.maximum(np.asarray(sc, np.float32), 0.001))
         for m in base:
             mm = m.moved(pos, tuple(rot), sc)
             if not o.shadow:
@@ -515,6 +628,32 @@ class Scene:
             out.append(mm)
         o._last_pos = pos
         return out
+
+    def _entrance(self, o, lt, pos, rot, sc):
+        style = o.entrance
+        k = max(0.0, lt) / ENTRANCE_TIME.get(style, 0.45)
+        pos = pos.copy()
+        if style == "drop":
+            y, sq = _drop(k)
+            pos[1] += y
+            sc = sc * np.array([1 + 0.12 * sq, 1 - 0.2 * sq, 1 + 0.12 * sq], np.float32)
+        elif style == "rise":
+            e = ease_back(k, 1.1)
+            sc = sc * np.array([0.55 + 0.45 * ease_out(k), max(0.001, e), 0.55 + 0.45 * ease_out(k)], np.float32)
+        elif style == "flip":
+            rot[1] += -110.0 * (1 - ease_back(k, 1.6))
+            sc = sc * min(1.0, 0.15 + 1.7 * k)
+        elif style == "hop":
+            pos[1] += 0.45 * math.sin(math.pi * min(1.0, k))
+            sc = sc * ease_back(min(1.0, k * 1.5))
+        elif style == "swoop":
+            e = ease_out(k)
+            pos += np.array([-2.6 * o.side, 2.2, 0], np.float32) * (1 - e)
+            rot[2] += 18.0 * o.side * (1 - e)
+            sc = sc * min(1.0, 0.2 + 2.0 * k)
+        else:
+            sc = sc * max(0.001, ease_back(k))
+        return pos, rot, sc
 
     # ------------------------------------------------------------ public
     def frame(self, t):
@@ -527,7 +666,7 @@ class Scene:
                 top = max(float(m.v[:, 1].max()) for m in ms if len(m.v))
                 cx = np.mean([m.v.mean(axis=0) for m in ms if len(m.v)], axis=0)
                 labels.append(((float(cx[0]), top + 0.15, float(cx[2])), o.label,
-                               min(1.0, (t - o.appear - 0.35) / 0.4)))
+                               min(1.0, (t - o.appear - 0.3) / 0.7)))
         for fn in self.dyn:
             meshes += [m for m in fn(t) if m is not None]
         if self.effects:
@@ -536,7 +675,44 @@ class Scene:
             r = fn(t)
             if r:
                 labels.extend(r if isinstance(r, list) else [r])
-        return meshes, self.camera(t), self.look, labels
+        return meshes, self.camera(t), self._look_at(t), labels
+
+    def _look_at(self, t):
+        """The light slowly sweeps across the scene during the slide, so shadows glide (subtle)."""
+        if self.kind not in ("world", "compare", "title") or not self.look or not self.spec.get("_sweep", True):
+            return self.look
+        L = self.look.light
+        a = math.radians(-14 + 28 * ease(t / self.dur)) * (1 if self.seed % 2 else -1)
+        c, s_ = math.cos(a), math.sin(a)
+        lk = copy.copy(self.look)
+        lk.light = np.array([c * L[0] + s_ * L[2], L[1], -s_ * L[0] + c * L[2]], np.float32)
+        return lk
+
+    def motion(self, t, dt, W, H):
+        """How far (pixels) things on screen move between t - dt and t: the camera and anything travelling."""
+        c0, c1 = self.camera(t - dt), self.camera(t)
+        pts = [self.target] + [o.pos + np.array([0, 0.8, 0], np.float32) for o in self.objs if o.focus]
+        movers = [o for o in self.objs if (o.action in ("drive", "walk", "run", "fly", "launch", "orbit", "fall",
+                                                        "walk_to", "spin") or
+                                           (o.pop and 0 <= t - o.appear < ENTRANCE_TIME.get(o.entrance, 0.45)))
+                  and t >= o.appear]
+        P = np.array(pts, np.float32)
+        a, za = c0.project(P, W, H)
+        b, zb = c1.project(P, W, H)
+        ok = (za > 0.2) & (zb > 0.2)
+        best = float(np.max(np.linalg.norm(a - b, axis=1)[ok])) if ok.any() else 0.0
+        for o in movers[:6]:
+            q = []
+            for tt in (t - dt, t):
+                ms = [m for m in self._obj_meshes(o, tt) if len(m.v)]
+                q.append(np.mean([m.v.mean(axis=0) for m in ms], axis=0) if ms else None)
+            if q[0] is not None and q[1] is not None:
+                pa, za = c1.project(np.array([q[0]], np.float32), W, H)
+                pb, zb = c1.project(np.array([q[1]], np.float32), W, H)
+                if za[0] > 0.2 and zb[0] > 0.2:
+                    best = max(best, float(np.linalg.norm(pa[0] - pb[0])))
+        self.camera(t)
+        return best
 
     def camera(self, t):
         self.dof = None
@@ -546,12 +722,24 @@ class Scene:
             c1 = self.shots[idx + 1][0] if idx + 1 < len(self.shots) else self.dur
             if shot is not None:
                 cam = self._shot_camera(shot, t, c0, c1)
+                g = 1.0
+                if shot.get("glide") and t - c0 < GLIDE:
+                    g = ease((t - c0) / GLIDE)
+                    prev = self._shot_at(idx - 1, c0)
+                    cam = _blend_cameras(prev, cam, g)
                 if shot["kind"] == "close" and self.spec.get("_dof", True):
-                    # (focus distance, strength): the lens settles on the subject just after the cut
-                    self.dof = (float(np.linalg.norm(cam.eye - cam.target)), min(1.0, 0.55 + (t - c0) / 0.5))
+                    # (focus distance, strength): the lens settles on the subject after the cut or glide
+                    self.dof = (float(np.linalg.norm(cam.eye - cam.target)),
+                                min(1.0, 0.55 + (t - c0) / 0.5) * g)
                 return cam
             return self._main_camera(t, c1)
         return self._main_camera(t, self.dur)
+
+    def _shot_at(self, idx, t):
+        """The camera of shot idx at time t (where a glide starts from)."""
+        c0, shot = self.shots[idx]
+        c1 = self.shots[idx + 1][0] if idx + 1 < len(self.shots) else self.dur
+        return self._main_camera(t, c1) if shot is None else self._shot_camera(shot, t, c0, c1)
 
     def _main_camera(self, t, span):
         k = ease(t / max(0.5, span))
@@ -589,7 +777,8 @@ class Scene:
             if o.action == "launch" and o.focus:
                 st = o.act_at if o.act_at is not None else self.dur * 0.25
                 rise = 9 * (max(0.0, t - st) / max(1.0, self.dur - st)) ** 2
-                tg = tg + np.array([0, 0.55 * rise, 0], np.float32)
+                tg = tg + np.array([0, 0.85 * rise, 0], np.float32)   # the camera follows it up
+                dist *= 1.0 + 0.04 * rise
                 break
         fov = 38.0
         return Camera.orbit(tg, dist, az, el, fov)
@@ -710,6 +899,7 @@ class Scene:
         if not self.objs:
             self.objs.append(Obj("lightbulb", (0, 0, 0), 0, 1.0, "spin"))
         self._tidy_layout()
+        self._clear_lanes()
         self._set_env(self.spec.get("env") or "studio")
 
     def _text_fn(self, text, color=None):
@@ -796,7 +986,8 @@ class Scene:
             seen = [o for o in focus if o.appear <= c + 1.0]
             subject = max(seen, key=lambda o: o.appear) if seen else focus[0]
             shot = {"kind": kinds[i % 2], "subject": subject, "side": rng.choice([-1, 1]),
-                    "mode": rng.choice(["push", "orbit", "rise", "pull"])}
+                    "mode": rng.choice(["push", "orbit", "rise", "pull"]),
+                    "glide": rng.random() < 0.45}   # some changes glide from the last shot instead of cutting
             shot["az"] = self._clear_angle(shot, c)
             shots.append((c, shot))
         return shots
@@ -1014,9 +1205,10 @@ class Scene:
 
             def lab_fn(t, h=h, x=x, start=start, lab=lab, v=v):
                 k = ease_out(min(1.0, max(0.0, t - start) / 1.1))
-                a = min(1.0, max(0.0, t - start - 0.7) / 0.4)
-                return ((x, 0.12 + h * k + 0.25, 0), f"{lab}\n{fmt_value(v, unit)}" if lab else fmt_value(v, unit),
-                        a) if a > 0 else None
+                a = min(1.0, max(0.0, t - start - 0.15) / 0.7)
+                shown = v if k > 0.995 else _counted(v, k)          # the number counts up as the bar grows
+                return ((x, 0.12 + h * k + 0.25, 0), f"{lab}\n{fmt_value(shown, unit)}" if lab else
+                        fmt_value(shown, unit), a) if a > 0 else None
             self.extra_labels.append(lab_fn)
         self.target = np.array([0, 1.5, 0], np.float32)
         self.dist = max(6.5, width * 1.35 + 3.5) * (1.0 if self.aspect >= 1 else 1.05)
@@ -1370,7 +1562,8 @@ class Scene:
         self._set_env(self.spec.get("env") or "studio")
         model = MD.resolve(self.spec.get("model") or "") or "coins"
         self.objs.append(Obj(model, (2.2 if self.aspect >= 1 else 0, 0, -0.5), -20, 1.3, "turn", 0.2))
-        self.big_text = (str(self.spec.get("number", self.spec.get("text", ""))), str(self.spec.get("label", "")))
+        self.big_text = (str(self.spec.get("number", self.spec.get("text", ""))), str(self.spec.get("label", "")),
+                         "count")   # the number counts up as it appears
         self.fixed_target = True
         self.target = np.array([0.6 if self.aspect >= 1 else 0, 1.1, 0], np.float32)
         self.dist = 7.0 if self.aspect >= 1 else 9.0

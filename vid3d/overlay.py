@@ -1,6 +1,7 @@
 """2D text drawn on top of the 3D picture: headline caption, object labels, big numbers, title cards and
 word-by-word captions for Shorts. Drawn at full resolution so text stays crisp."""
 import math
+import re
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
@@ -86,15 +87,24 @@ def draw_labels(img, labels, cam, theme="Clean", scale=1.0, avoid=()):
                 break
             by = hit[0][3] + 10 * s
         placed.append((bx, by, bx + bw, by + bh))
-        a = int(255 * alpha)
-        d.line([(x, y), (bx + bw / 2, by + bh)], fill=_rgba(th[2], a), width=max(2, int(4 * s)))
-        r = 9 * s
+        # drawn on in order: the dot pops, the pointer line grows toward the tag, then the tag fades up
+        dot_k = min(1.0, alpha / 0.2)
+        line_k = ease_out(min(1.0, max(0.0, (alpha - 0.1) / 0.45)))
+        box_k = min(1.0, max(0.0, (alpha - 0.4) / 0.6))
+        a = int(255 * dot_k)
+        ex, ey = bx + bw / 2, by + bh
+        if line_k > 0:
+            d.line([(x, y), (x + (ex - x) * line_k, y + (ey - y) * line_k)], fill=_rgba(th[2], 255),
+                   width=max(2, int(4 * s)))
+        r = 9 * s * (0.4 + 0.6 * ease_out(dot_k))
         d.ellipse([x - r, y - r, x + r, y + r], fill=_rgba(th[2], a), outline=_rgba("#ffffff", a), width=max(1, int(3 * s)))
-        box = (bx, by, bx + bw, by + bh)
-        _shadowed_box(layer, box, int(16 * s), _rgba(th[3], int(235 * alpha)), int(70 * alpha))
-        d = ImageDraw.Draw(layer)
-        for i, ln in enumerate(lines):
-            d.text((bx + bw / 2, by + 11 * s + i * lh + lh / 2), ln, font=font, fill=_rgba(th[4], a), anchor="mm")
+        if box_k > 0:
+            box = (bx, by, bx + bw, by + bh)
+            _shadowed_box(layer, box, int(16 * s), _rgba(th[3], int(235 * box_k)), int(70 * box_k))
+            d = ImageDraw.Draw(layer)
+            for i, ln in enumerate(lines):
+                d.text((bx + bw / 2, by + 11 * s + i * lh + lh / 2), ln, font=font, fill=_rgba(th[4], int(255 * box_k)),
+                       anchor="mm")
     img = img.convert("RGBA")
     img.alpha_composite(layer)
     return img.convert("RGB")
@@ -154,8 +164,31 @@ def draw_caption(img, text, t, theme="Clean", section="", vertical=False):
     return img.convert("RGB")
 
 
+_NUM = re.compile(r"\d[\d,]*(?:\.\d+)?")
+
+
+def counting(text, k):
+    """'$4.5 billion' at k = 0.5 -> '$2.3 billion'. Years (a bare 1000-2100) don't count up."""
+    m = _NUM.search(text or "")
+    if not m or k >= 0.999:
+        return text
+    raw = m.group(0)
+    try:
+        v = float(raw.replace(",", ""))
+    except ValueError:
+        return text
+    if text.strip() == raw and 1000 <= v <= 2100 and "." not in raw and "," not in raw:
+        return text
+    dec = len(raw.split(".")[1]) if "." in raw else 0
+    x = v * k
+    s = f"{x:,.{dec}f}" if "," in raw else f"{x:.{dec}f}"
+    return text[:m.start()] + s + text[m.end():]
+
+
 def draw_big_text(img, big, t, theme="Clean", vertical=False):
-    text, sub = big
+    text, sub = big[0], big[1]
+    if len(big) > 2 and big[2] == "count":
+        text = counting(text, ease_out(min(1.0, max(0.0, t - 0.3) / 1.5)))
     if not text and not sub:
         return img
     W, H = img.size

@@ -173,7 +173,7 @@ class App(tk.Tk):
         for key in ("burn_subtitles", "make_thumbnail", "make_shorts", "camera_cuts", "wiki_images",
                     "credits_on_screen", "photo_people", "photo_allow_sa", "src_nasa", "src_openverse", "src_met",
                     "src_smithsonian", "models_online", "models_allow_ccby", "review_pictures", "photo_captions", "smart_reading", "smart_pacing",
-                    "emphasis", "check_updates_on_start", "duck_music", "depth_of_field", "variety"):
+                    "emphasis", "check_updates_on_start", "duck_music", "depth_of_field", "variety", "motion_blur"):
             var(key, bv)
         self.v["music_volume"] = dv(value=float(s.get("music_volume", 0.1)))
         self.v["tts_speed"] = dv(value=float(s.get("tts_speed", 1.0)))
@@ -352,6 +352,8 @@ class App(tk.Tk):
                      values=["Off", "Some", "Lots"]).pack(side="left")
         ttk.Combobox(o2, textvariable=self.pic_style, state="readonly", width=34,
                      values=list(PIC_STYLES.values())).pack(side="left", padx=6)
+        ttk.Checkbutton(o2, text="Approve pictures first (keep, swap or remove each)",
+                        variable=self.v["review_pictures"]).pack(side="left", padx=(12, 0))
         o3 = ttk.Frame(f)
         o3.pack(fill="x", pady=(10, 0))
         ttk.Label(o3, text="Music", font=big).pack(side="left", padx=(0, 8))
@@ -860,6 +862,8 @@ class App(tk.Tk):
         ttk.Checkbutton(vid, text="Variety: no two scenes in a row alike (new camera moves; a real picture "
                                   "where a scene would repeat)",
                         variable=self.v["variety"]).grid(row=9, column=1, columnspan=2, sticky="w", padx=6)
+        ttk.Checkbutton(vid, text="Motion blur on fast movement (graphics card only; a little slower)",
+                        variable=self.v["motion_blur"]).grid(row=10, column=1, columnspan=2, sticky="w", padx=6)
         ex = ttk.LabelFrame(top, text="Extras", padding=10)
         ex.pack(side="left", fill="both", expand=True, padx=12)
         ttk.Checkbutton(ex, text="Thumbnail", variable=self.v["make_thumbnail"]).grid(row=0, column=0, sticky="w")

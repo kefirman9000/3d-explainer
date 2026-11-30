@@ -1,4 +1,6 @@
 """One finished frame = 3D scene + text on top."""
+import numpy as np
+
 from . import overlay
 from .engine import render
 from .scenes import Scene
@@ -48,8 +50,7 @@ def _motion_blur(img, kind, amount):
     return img
 
 
-def render_frame(scene, t, W, H, slide=None, theme="Clean", ss=2, words=None, watermark="", show_caption=True,
-                 fade_in=0.0, fade_out=0.0, trans_in=None, trans_out=None):
+def _draw3d(scene, t, W, H, ss, trans_in, trans_out):
     meshes, cam, look, labels = scene.frame(t)
     tr = _transition(trans_in, trans_out, t, scene.dur)
     if tr and tr[0] in ("whip", "zoom"):
@@ -59,6 +60,30 @@ def render_frame(scene, t, W, H, slide=None, theme="Clean", ss=2, words=None, wa
     if getattr(scene, "photo", None):
         from .engine import BACKEND
         img = draw_photo(img, scene, t, cam, warp=BACKEND["last"] != "gpu")
+    return img, meshes, cam, look, labels, tr
+
+
+def render_frame(scene, t, W, H, slide=None, theme="Clean", ss=2, words=None, watermark="", show_caption=True,
+                 fade_in=0.0, fade_out=0.0, trans_in=None, trans_out=None, shutter=0.0):
+    """shutter > 0 (seconds, e.g. half a frame): fast movement gets real motion blur (a few in-between moments
+    blended), on the graphics card only. Transitions have their own blur."""
+    subs = []
+    if shutter > 0 and t > shutter and not _transition(trans_in, trans_out, t, scene.dur):
+        from .engine import BACKEND
+        if BACKEND.get("last") == "gpu" or (BACKEND.get("mode") == "gpu" and not BACKEND.get("failed")):
+            px = scene.motion(t, shutter, W, H)
+            n = int(min(5, 1 + px // max(4.0, W / 240)))     # a sample for every ~8 px moved (at 1080p)
+            if n >= 2:
+                subs = [t - shutter * (k + 1) / n for k in range(n - 1)][::-1]
+    acc = None
+    for st in subs:   # the earlier moments first, so the scene ends up in its state at t
+        a = np.asarray(_draw3d(scene, st, W, H, ss, trans_in, trans_out)[0], np.float32)
+        acc = a if acc is None else acc + a
+    img, meshes, cam, look, labels, tr = _draw3d(scene, t, W, H, ss, trans_in, trans_out)
+    if acc is not None:
+        from PIL import Image
+        img = Image.fromarray(np.clip((acc + np.asarray(img, np.float32)) / (len(subs) + 1) + 0.5, 0, 255)
+                              .astype(np.uint8), "RGB")
     if getattr(scene, "dof", None):  # close-up: background softly out of focus (labels and text stay sharp)
         from . import dof
         try:
@@ -93,7 +118,6 @@ def render_frame(scene, t, W, H, slide=None, theme="Clean", ss=2, words=None, wa
     if fade_out > 0 and t > scene.dur - fade_out:
         k = min(k, (scene.dur - t) / fade_out)
     if k < 1.0:
-        import numpy as np
         from .engine import rgb
         c = tuple(int(x * 255) for x in rgb(look.bg_bottom))
         img = overlay.fade(img, k, c)

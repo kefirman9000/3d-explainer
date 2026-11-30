@@ -20,7 +20,7 @@ It looks and works like Stick Explainer, in light or dark mode (🌙 in the top 
 
 - **Top bar:** New, Open, Save, Load sample, 🩺 Check my setup, 🌙 Dark / ☀ Light, 📝 Description, 🗂 Storyboard (every scene on one sheet; click one to edit it) and ⟳ Update.
 - **Status strip:** Ollama and ComfyUI (running or stopped, with Start/Stop and Free GPU buttons), whether 3D is drawn on your graphics card or the CPU, 🔇 Stop sound and ⏹ Stop current job.
-- **★ Easy:** type a topic, paste a link, an article or your own script, then pick what to make, how long, a voice, the language, pictures and music (or **🎵 Use my own song**), and press **🎬 Make my video**. *More options* has the audience, tone, look and transitions.
+- **★ Easy:** type a topic, paste a link, an article or your own script, then pick what to make, how long, a voice, the language, pictures (tick **Approve pictures first** to keep, swap or remove each one before the video is made) and music (or **🎵 Use my own song**), and press **🎬 Make my video**. *More options* has the audience, tone, look and transitions.
 - **1 Script:** the Ollama model, topic ideas, and writing the script on its own.
 - **2 Scenes:** every slide with a big 3D preview. Edit the narration, headline, 3D scene and picture search, or ask the AI for a new scene.
 - **3 Voice:** every voice, reading style, speed, voice polish, premium keys and pronunciations.
@@ -66,6 +66,14 @@ It looks and works like Stick Explainer, in light or dark mode (🌙 in the top 
 - **Edited like a real video:** long lines get 2-3 camera shots (wide, a close-up of what's being talked about, another angle), and scenes flow together with whip pans and zoom-throughs (or fades, or cuts).
 - **Depth of field on close-ups:** what the camera is looking at stays sharp and the background softly blurs, like a real lens (on the graphics card or the CPU; *Render* tab).
 - **Variety:** no two scenes in a row look alike. Each slide gets a different camera move from the last two, a scene that would repeat in a plain studio gets another studio look, and one that would repeat in a place the story needs (the Moon, a forest…) gets a real picture instead, or at least a new angle (*Render* tab).
+- **Animation that feels filmed:**
+  - Things arrive in their own way: heavy things drop in and bounce, buildings and trees grow out of the ground, signs and screens flip round, people and animals hop in, flying things swoop in.
+  - Cars, walkers and planes speed up and slow down instead of moving at one speed. Things that cross the scene use a lane in front of everything else.
+  - Nothing is perfectly still: people breathe and shift their weight, and objects turn a touch.
+  - Water, snow and other moving places animate smoothly at any frame rate.
+  - **Motion blur** on fast movement (graphics card), and some camera changes glide from shot to shot instead of cutting.
+  - The light slowly sweeps across each scene, so shadows glide.
+  - Labels draw themselves on (dot, pointer line, then the tag), big numbers count up, and chart values count up as the bars grow.
 - **Effects:** confetti, sparks, sparkles, smoke, steam, dust, rain, snow, falling leaves or money, explosions, fireworks, bubbles, splashes and hearts.
 - **Solid 3D text** for years, numbers and titles.
 - **People that interact:** someone can walk over to someone else, point at things, talk with gestures, look at or wave at another object.
