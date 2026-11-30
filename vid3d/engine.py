@@ -379,7 +379,8 @@ def triangulate(poly):
             a, b, c = pts[i0], pts[i1], pts[i2]
             if cross(a, b, c) <= 1e-12:
                 continue
-            if any(inside(pts[j], a, b, c) for j in idx if j not in (i0, i1, i2)):
+            if any(inside(pts[j], a, b, c) for j in idx
+                   if j not in (i0, i1, i2) and pts[j] != a and pts[j] != b and pts[j] != c):
                 continue
             out.append((i0, i1, i2))
             idx.pop(k)
@@ -573,6 +574,13 @@ def _background(W, H, look, seed=7):
     return _BG_CACHE[key].copy()
 
 
+def _background_cached(W, H, look, seed=7):
+    key = (W, H, look.bg_top, look.bg_bottom, bool(look.stars), seed)
+    if key not in _BG_CACHE:
+        _background(W, H, look, seed)
+    return _BG_CACHE[key]
+
+
 def _make_background(W, H, look, seed=7):
     fW, fH = W, H
     W, H = max(16, W // 4), max(16, H // 4)
@@ -623,8 +631,34 @@ def _floor(img, cam, look, W, H, radius=14.0):
                     draw.line([tuple(P[0]), tuple(P[1])], fill=gcol, width=max(1, W // 900))
 
 
-def render(meshes, cam, W=1920, H=1080, look=None, ss=2, background=None):
-    """Draw meshes and return an RGB PIL image of size (W, H)."""
+BACKEND = {"mode": "auto", "last": "", "failed": "", "info": ""}
+
+
+def set_backend(mode):
+    """auto (GPU if it works), gpu, or cpu."""
+    BACKEND["mode"] = mode or "auto"
+
+
+def render(meshes, cam, W=1920, H=1080, look=None, ss=2, background=None, quads=None):
+    """Draw meshes and return an RGB PIL image of size (W, H). Uses the graphics card when it can."""
+    look = look or Look()
+    if BACKEND["mode"] != "cpu" and not BACKEND["failed"] and background is None:
+        try:
+            from . import gpu
+            key = (W, H, look.bg_top, look.bg_bottom, bool(look.stars), 7)
+            bg = _background_cached(W, H, look)
+            img = gpu.render(meshes, cam, W, H, look, bg, key, quads, samples=8 if ss >= 2 else 4)
+            if not BACKEND["info"]:
+                BACKEND["info"] = gpu.info()
+            BACKEND["last"] = "gpu"
+            return img
+        except Exception as e:  # no OpenGL 3.3, driver trouble, moderngl missing: draw on the CPU instead
+            BACKEND["failed"] = f"{e.__class__.__name__}: {str(e)[:300]}"
+    BACKEND["last"] = "cpu"
+    return _render_cpu(meshes, cam, W, H, look, ss, background)
+
+
+def _render_cpu(meshes, cam, W=1920, H=1080, look=None, ss=2, background=None):
     look = look or Look()
     SW, SH = int(W * ss), int(H * ss)
     img = background.resize((SW, SH)) if background is not None else _background(SW, SH, look)

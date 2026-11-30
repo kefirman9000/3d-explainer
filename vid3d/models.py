@@ -4,6 +4,7 @@ Every model is a function (t=seconds, color=None) -> [Mesh], standing on the flo
 x/z, roughly 1.5-2 units tall. `t` lets parts move (gears turn, blades spin, clock hands tick).
 """
 import math
+import os
 
 import numpy as np
 
@@ -1120,6 +1121,10 @@ def figure(t=0, color="#4361ee", skin="#f1c27d", pose="stand", hair="#3d2c23", h
             el, hand = (s * 0.42, 1.6, 0.0), (s * 0.5, 1.95, 0.0)
         elif pose == "think" and s > 0:
             el, hand = (s * 0.3, 1.15, 0.25), (s * 0.08, 1.55, 0.22)
+        elif pose == "talk":
+            g = 0.5 + 0.5 * math.sin(t * 5 + (0 if s > 0 else 2.1) + phase)
+            el = (s * 0.3, 1.12, 0.2)
+            hand = (s * (0.25 + 0.12 * g), 1.2 + 0.18 * g, 0.48)
         else:
             a = math.radians(-sw * s)
             el = (s * 0.3, 1.42 - 0.3 * math.cos(a), 0.3 * math.sin(a))
@@ -1140,61 +1145,108 @@ def figure(t=0, color="#4361ee", skin="#f1c27d", pose="stand", hair="#3d2c23", h
     return M(out, (0, lift, 0))
 
 
+PEOPLE_STYLE = {
+    "man": dict(color="#457b9d"), "woman": dict(color="#e76f51", hair="#6b4226", skirt=True),
+    "walker": dict(color="#2a9d8f", pose="walk"), "runner": dict(color="#e63946", pose="run"),
+    "waver": dict(color="#7209b7", pose="wave"),
+    "scientist": dict(color="#f8f9fa", hair="#adb5bd", pose="think"),
+    "teacher": dict(color="#6a4c93", pose="point"), "child": dict(color="#ffb703", pose="cheer", scale=0.65),
+    "astronaut": dict(color="#f8f9fa", skin="#f8f9fa", hair=None, helmet="#f8f9fa", pants="#f8f9fa", pack=True),
+    "doctor": dict(color="#f8f9fa", pants="#118ab2", steth=True), "worker": dict(color="#fb8500", hair="#ffd60a"),
+    "uniformed": dict(color="#606c38", pants="#283618", hair="#283618"),
+}
+
+
+def person(model, t=0, color=None, pose=None):
+    """Any person model in any pose (stand, walk, run, wave, point, cheer, think, talk)."""
+    st = dict(PEOPLE_STYLE.get(model, PEOPLE_STYLE["man"]))
+    p = pose or st.get("pose", "stand")
+    if model == "astronaut" and pose is None:
+        p = "wave" if math.sin(t * 0.5) > 0 else "stand"
+    kw = {k: st[k] for k in ("skin", "hair", "helmet", "pants") if k in st}
+    out = figure(t, color or st["color"], pose=p, **kw)
+    c = color or st["color"]
+    if st.get("skirt"):
+        out.append(lathe([(0.17, 0.62), (0.32, 0.65), (0.22, 1.0)], 14, c))
+    if st.get("pack"):
+        out.append(rounded_box(0.42, 0.5, 0.2, 0.06, 2, "#dee2e6").moved((0, 1.0, -0.3)))
+    if st.get("steth"):
+        out.append(tube([(-0.15, 1.45, 0.2), (0, 1.25, 0.25), (0.15, 1.45, 0.2)], 0.02, 5, "#343a40"))
+    if st.get("scale"):
+        out = M(out, (0, 0, 0), (0, 0, 0), st["scale"])
+    return out
+
+
 def m_man(t=0, color=None):
-    return figure(t, _c(color, "#457b9d"))
+    return person("man", t, color)
+
+
 
 
 def m_woman(t=0, color=None):
-    out = figure(t, _c(color, "#e76f51"), hair="#6b4226")
-    out.append(lathe([(0.17, 0.62), (0.32, 0.65), (0.22, 1.0)], 14, _c(color, "#e76f51")))
-    return out
+    return person("woman", t, color)
+
+
 
 
 def m_walker(t=0, color=None):
-    return figure(t, _c(color, "#2a9d8f"), pose="walk")
+    return person("walker", t, color)
+
+
 
 
 def m_runner(t=0, color=None):
-    return figure(t, _c(color, "#e63946"), pose="run")
+    return person("runner", t, color)
+
+
 
 
 def m_waver(t=0, color=None):
-    return figure(t, _c(color, "#7209b7"), pose="wave")
+    return person("waver", t, color)
+
+
 
 
 def m_scientist(t=0, color=None):
-    out = figure(t, _c(color, "#f8f9fa"), pose="think", hair="#adb5bd")
-    return out
+    return person("scientist", t, color)
+
+
 
 
 def m_teacher(t=0, color=None):
-    return figure(t, _c(color, "#6a4c93"), pose="point")
+    return person("teacher", t, color)
+
+
 
 
 def m_child(t=0, color=None):
-    return M(figure(t, _c(color, "#ffb703"), pose="cheer"), (0, 0, 0), (0, 0, 0), 0.65)
+    return person("child", t, color)
+
+
 
 
 def m_astronaut(t=0, color=None):
-    c = _c(color, "#f8f9fa")
-    out = figure(t, c, skin=c, pose="wave" if math.sin(t * 0.5) > 0 else "stand", hair=None, helmet="#f8f9fa",
-                 pants=c)
-    out.append(rounded_box(0.42, 0.5, 0.2, 0.06, 2, "#dee2e6").moved((0, 1.0, -0.3)))
-    return out
+    return person("astronaut", t, color)
+
+
 
 
 def m_doctor(t=0, color=None):
-    out = figure(t, _c(color, "#f8f9fa"), pants="#118ab2")
-    out.append(tube([(-0.15, 1.45, 0.2), (0, 1.25, 0.25), (0.15, 1.45, 0.2)], 0.02, 5, "#343a40"))
-    return out
+    return person("doctor", t, color)
+
+
 
 
 def m_worker(t=0, color=None):
-    return figure(t, _c(color, "#fb8500"), helmet=None, hair="#ffd60a")
+    return person("worker", t, color)
+
+
 
 
 def m_soldier_free(t=0, color=None):  # uniformed person, no weapon
-    return figure(t, _c(color, "#606c38"), pants="#283618", hair="#283618")
+    return person("uniformed", t, color)
+
+
 
 
 def m_crowd(t=0, color=None):
@@ -1739,7 +1791,32 @@ def resolve(name):
     return None
 
 
+def resolve_any(name):
+    """A built-in model name, or 'lib:<path>' for a model from your 3D library (models3d folder)."""
+    n = str(name or "")
+    if n.startswith("lib:"):
+        return n
+    key = resolve(n)
+    if key and (key == n.strip().lower().replace(" ", "_").replace("-", "_") or n.strip().lower() in ALIASES):
+        return key
+    try:
+        from . import lib3d
+        p = lib3d.find(n)
+        if p:
+            return "lib:" + os.path.relpath(p, lib3d.FOLDER).replace("\\", "/")
+    except Exception:
+        pass
+    return key
+
+
 def build(name, t=0.0, color=None):
+    if str(name).startswith("lib:"):
+        from . import lib3d
+        try:
+            p = name[4:]
+            return lib3d.meshes(p if os.path.isabs(p) else os.path.join(lib3d.FOLDER, p), color)
+        except Exception:
+            return MODELS["cube"][0](t, color)
     key = resolve(name) or "cube"
     return MODELS[key][0](t, color)
 

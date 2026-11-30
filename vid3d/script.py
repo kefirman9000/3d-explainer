@@ -160,22 +160,39 @@ def lang_rule(language):
 # ---------------------------------------------------------------- the scene catalogue the writer sees
 def catalogue():
     model_names = ", ".join(sorted(MD.MODELS.keys()))
+    try:
+        from . import lib3d, particles
+        extra = lib3d.names(250)
+        effects = ", ".join(particles.EFFECTS)
+    except Exception:
+        extra, effects = [], "confetti, smoke, sparks, rain, snow, explosion, fireworks"
+    lib_line = (f"\n   ALSO from the user's 3D library: {', '.join(extra)}" if extra else "")
     env_names = "; ".join(f"{k} ({v[1]})" for k, v in envs.ENVS.items())
     return f"""Every slide has a "scene": a moving 3D picture built from a kit. Pick ONE scene type:
 
 1. "world" (use for most slides: places, people, objects, events, stories):
    {{"type": "world", "env": ENV, "camera": CAMERA, "objects": [OBJECT, ...]}}  (1-5 objects)
    OBJECT = {{"model": MODEL, "where": WHERE, "action": ACTION, "label": "optional 1-4 words",
-             "count": 1, "size": 1.0, "color": "#rrggbb optional"}}
+             "count": 1, "size": 1.0, "color": "#rrggbb optional", "to": "another object's model or label (for
+             walk_to/point_at/talk/look_at)", "effect": "optional EFFECT on this object"}}
    ENV: {env_names}
-   MODEL (ONLY these names): {model_names}
+   MODEL: {model_names}{lib_line}
+   Any other simple real-world object or animal in 1-2 words is also allowed ("giraffe", "windmill", "piano"): it is
+   looked up in a free 3D model library. Use "text" with "text": "1969" for big solid 3D words or numbers.
    WHERE: center, left, right, front, back, front_left, front_right, back_left, back_right, far_left, far_right,
           far, sky, sky_left, sky_right, above
-   ACTION: none, spin, turn, bob, pulse, shake, drive (vehicles cross), walk (people/animals cross), fly (planes,
-           birds, comets cross the sky), launch (rockets take off), orbit, fall (drops in), grow (rises up)
+   ACTION: none, spin, turn, bob, pulse, shake, drive (vehicles cross), walk / run (people/animals cross), fly
+           (planes, birds, comets cross the sky), launch (rockets take off, with smoke), orbit, fall (drops in),
+           grow (rises up), explode (blows up), walk_to (a person walks over to "to"), point_at, talk (two people
+           facing each other, gesturing), look_at, wave
+   EFFECT: {effects}. Scene-wide: "effects": ["rain"] (weather, celebrations, fireworks).
+   Timing is automatic: each object pops in when the narration first names it (so name things in the narration
+   and use the same words in "model" or "label"); launches/explosions happen when the narration says so.
    Example (Moon landing): {{"type": "world", "env": "moon", "camera": "orbit", "objects": [
-     {{"model": "lander", "where": "center"}}, {{"model": "astronaut", "where": "left", "action": "walk",
-      "label": "Buzz Aldrin"}}, {{"model": "flag", "where": "right"}}]}}
+     {{"model": "lander", "where": "center"}}, {{"model": "astronaut", "where": "left", "action": "walk_to",
+      "to": "flag", "label": "Buzz Aldrin"}}, {{"model": "flag", "where": "right"}}]}}
+   Example (a celebration): {{"type": "world", "env": "city", "effects": ["fireworks"], "objects": [
+     {{"model": "crowd", "where": "center", "effect": "confetti"}}, {{"model": "text", "text": "2000", "where": "back"}}]}}
 2. "globe": WHERE in the world. {{"type": "globe", "places": ["Japan", "Brazil", "Paris"]}} (countries, US states,
    big cities; the globe turns to each one)
 3. "bar_chart": ONLY real numbers the narration says. {{"type": "bar_chart", "unit": "%|$|km|people|...",
@@ -265,7 +282,16 @@ def clean_scene(sc, narration="", i=0):
                 o = {"model": o}
             if not isinstance(o, dict):
                 continue
-            name = MD.resolve(o.get("model") or o.get("name") or o.get("object") or "")
+            raw = str(o.get("model") or o.get("name") or o.get("object") or "").strip()
+            if raw.lower() in ("text", "3d_text", "number", "words") or (o.get("text") and not raw):
+                name = "text"
+            else:
+                name = MD.resolve(raw)
+                if not name or (name != raw.lower().replace(" ", "_") and raw.lower() not in MD.ALIASES):
+                    # not an exact kit name: keep the writer's words, so the 3D library / Poly Pizza can find it
+                    lib = MD.resolve_any(raw)
+                    name = raw if (lib and str(lib).startswith("lib:")) or (not name and len(raw.split()) <= 3
+                                                                          and raw) else (name or raw)
             if not name:
                 continue
             o = dict(o, model=name)

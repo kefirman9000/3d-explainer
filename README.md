@@ -4,7 +4,7 @@ A Windows app that makes informational videos and YouTube Shorts with **moving 3
 
 **Topic, Wikipedia link, pasted article or your own script → Ollama writes the script and plans a 3D scene for every line → voices → animated 3D MP4 + subtitles + chapters + thumbnail + Shorts.**
 
-The 3D is drawn by code on your PC: there's no GPU, Blender or download needed, and nothing to license. Everything in the kit is original and safe for monetized videos.
+The 3D is drawn by code on your PC: on your **graphics card** when it can, with smooth shading, real shadows and glow, or on the CPU when it can't. There's no Blender and nothing to license; everything in the kit is original and safe for monetized videos.
 
 ## Getting started
 
@@ -48,6 +48,12 @@ Later versions arrive through **Check for updates** in the app.
     - molecules
     - size comparisons
     - big-number and title cards
+- **Timed to the narration:** things pop in when the narrator names them, rockets launch on "liftoff", bars rise as their labels are spoken, the globe turns to each country as it's mentioned, and timelines glide to each year.
+- **Edited like a real video:** long lines get 2-3 camera shots (wide, a close-up of what's being talked about, another angle), and scenes flow together with whip pans and zoom-throughs (or fades, or cuts).
+- **Effects:** confetti, sparks, sparkles, smoke, steam, dust, rain, snow, falling leaves or money, explosions, fireworks, bubbles, splashes and hearts.
+- **Solid 3D text** for years, numbers and titles.
+- **People that interact:** someone can walk over to someone else, point at things, talk with gestures, look at or wave at another object.
+- **Free CC0 3D model library:** drop Kenney, Quaternius or Poly Pizza packs (.glb, .obj or whole .zip files) into the `models3d` folder. The AI writer can then use thousands more objects. With a free Poly Pizza API key, anything missing is searched for and downloaded automatically: CC0 only, unless you allow CC-BY, which is then credited for you.
 - **Real pictures, like Stick Explainer**, from Wikimedia Commons, NASA, Openverse, the Smithsonian and the Met:
   - **Only free for monetized videos:** public domain, CC0 or CC BY (and CC BY-SA if you allow it), with logos and pictures of children skipped.
   - **Credits are written for you:** they go in the YouTube description, in `picture_licenses.txt`, and (optionally) in the picture's corner.
@@ -74,7 +80,7 @@ Later versions arrive through **Check for updates** in the app.
 
 ## Speed
 
-Frames are drawn on all your CPU cores at once. On a typical 8-16 core PC, a 10-minute 1080p video takes a few minutes to animate. For quick tests, set **Quality: draft** and **Resolution: 720p** in Settings.
+With a graphics card (OpenGL 3.3, any NVIDIA, AMD or Intel GPU from the last 10 years), frames are drawn on the GPU, several at once. Without one, they're drawn on all your CPU cores. **Check my setup** says which one is used, and why if the GPU isn't. On the GPU, a 10-minute 1080p video takes a few minutes to animate. On the CPU it's longer. For quick tests, set **Quality: draft** and **Resolution: 720p** in Settings.
 
 ## Tips
 

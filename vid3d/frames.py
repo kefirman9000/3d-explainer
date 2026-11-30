@@ -4,12 +4,61 @@ from .engine import render
 from .scenes import Scene
 
 
+def _transition(trans_in, trans_out, t, dur):
+    """(kind, amount 0-1, direction) of the transition happening at time t, or None."""
+    if trans_in and t < trans_in.get("dur", 0.3):
+        k = t / trans_in["dur"]
+        return trans_in["kind"], (1 - k) ** 2, trans_in.get("dir", 1), "in"
+    if trans_out and t > dur - trans_out.get("dur", 0.3):
+        k = (t - (dur - trans_out["dur"])) / trans_out["dur"]
+        return trans_out["kind"], k * k, trans_out.get("dir", 1), "out"
+    return None
+
+
+def _move_camera(cam, kind, amount, direction, side):
+    import math
+    import numpy as np
+    from .engine import Camera
+    off = cam.eye - cam.target
+    if kind == "whip":
+        a = math.radians(75 * amount * direction * (1 if side == "out" else -1))
+        c, s = math.cos(a), math.sin(a)
+        off = np.array([c * off[0] + s * off[2], off[1], -s * off[0] + c * off[2]], np.float32)
+    elif kind == "zoom":
+        off = off * ((1 - 0.85 * amount) if side == "out" else (1 + 1.8 * amount))
+    return Camera(cam.target + off, cam.target, cam.fov)
+
+
+def _motion_blur(img, kind, amount):
+    from PIL import Image
+    if amount < 0.03:
+        return img
+    W, H = img.size
+    if kind == "whip":
+        f = 1 + amount * 28
+        return img.resize((max(8, int(W / f)), H), Image.BOX).resize((W, H), Image.BILINEAR)
+    if kind == "zoom":
+        out = img
+        for k, wgt in ((1.05, 0.5), (1.12, 0.35), (1.22, 0.25)):
+            s = 1 + (k - 1) * amount
+            w2, h2 = int(W / s), int(H / s)
+            crop = img.crop(((W - w2) // 2, (H - h2) // 2, (W - w2) // 2 + w2, (H - h2) // 2 + h2)).resize((W, H))
+            out = Image.blend(out, crop, wgt * amount)
+        return out
+    return img
+
+
 def render_frame(scene, t, W, H, slide=None, theme="Clean", ss=2, words=None, watermark="", show_caption=True,
-                 fade_in=0.0, fade_out=0.0):
+                 fade_in=0.0, fade_out=0.0, trans_in=None, trans_out=None):
     meshes, cam, look, labels = scene.frame(t)
-    img = render(meshes, cam, W, H, look, ss=ss)
+    tr = _transition(trans_in, trans_out, t, scene.dur)
+    if tr and tr[0] in ("whip", "zoom"):
+        cam = _move_camera(cam, tr[0], tr[1], tr[2], tr[3])
+    quads = photo_quads(scene, t)
+    img = render(meshes, cam, W, H, look, ss=ss, quads=quads)
     if getattr(scene, "photo", None):
-        img = draw_photo(img, scene, t, cam)
+        from .engine import BACKEND
+        img = draw_photo(img, scene, t, cam, warp=BACKEND["last"] != "gpu")
     vertical = H > W
     avoid = []
     if slide and show_caption and not scene.big_text:
@@ -22,6 +71,11 @@ def render_frame(scene, t, W, H, slide=None, theme="Clean", ss=2, words=None, wa
     if slide and show_caption and not scene.big_text:
         img = overlay.draw_caption(img, slide.get("caption", ""), t, theme, slide.get("section", "")
                                    if slide.get("_first_in_section") else "", vertical)
+    if tr and tr[0] in ("whip", "zoom"):
+        img = _motion_blur(img, tr[0], tr[1])
+    elif tr and tr[0] == "fade":
+        from .engine import rgb
+        img = overlay.fade(img, 1 - tr[1], tuple(int(x * 255) for x in rgb(look.bg_bottom)))
     if words:
         img = overlay.draw_words(img, words, t)
     if watermark:
@@ -58,7 +112,39 @@ def _coeffs(dst, src):
     return np.linalg.solve(np.array(A, float), np.array(B, float)).tolist()
 
 
-def draw_photo(img, scene, t, cam):
+def _photo_image(scene):
+    """The picture cropped to its frame's shape (cached)."""
+    from PIL import Image
+    path = scene.photo["path"]
+    target = round(scene.photo["w"] / scene.photo["h"], 3)
+    key = (path, target)
+    if key not in _PHOTO_CACHE:
+        if len(_PHOTO_CACHE) > 8:
+            _PHOTO_CACHE.clear()
+        im = Image.open(path).convert("RGB")
+        im.thumbnail((1600, 1600))
+        sw, sh = im.size
+        if sw / sh > target:
+            cw = sh * target
+            box = ((sw - cw) / 2, 0, (sw + cw) / 2, sh)
+        else:
+            ch = sw / target
+            box = (0, (sh - ch) / 2, sw, (sh + ch) / 2)
+        _PHOTO_CACHE[key] = im.crop(tuple(int(round(x)) for x in box))
+    return _PHOTO_CACHE[key], key
+
+
+def photo_quads(scene, t):
+    if not getattr(scene, "photo", None):
+        return None
+    q = scene.photo_quad(t)
+    if not q:
+        return None
+    img, key = _photo_image(scene)
+    return [(q[0], img, str(key), 1.0)]
+
+
+def draw_photo(img, scene, t, cam, warp=True):
     from PIL import Image, ImageDraw
     from .fonts import get_font
     q = scene.photo_quad(t)
@@ -69,32 +155,19 @@ def draw_photo(img, scene, t, cam):
     P, z = cam.project(corners, W, H)
     if (z <= 0.1).any():
         return img
-    path = scene.photo["path"]
-    if path not in _PHOTO_CACHE:
-        if len(_PHOTO_CACHE) > 8:
-            _PHOTO_CACHE.clear()
-        im = Image.open(path).convert("RGB")
-        im.thumbnail((1600, 1600))
-        _PHOTO_CACHE[path] = im
-    src = _PHOTO_CACHE[path]
-    sw, sh = src.size
-    target = scene.photo["w"] / scene.photo["h"]
-    if sw / sh > target:  # crop to the frame's shape
-        cw = sh * target
-        box = ((sw - cw) / 2, 0, (sw + cw) / 2, sh)
-    else:
-        ch = sw / target
-        box = (0, (sh - ch) / 2, sw, (sh + ch) / 2)
-    srcq = [(box[0], box[1]), (box[2], box[1]), (box[2], box[3]), (box[0], box[3])]
     dst = [tuple(p) for p in P.tolist()]
-    try:
-        c = _coeffs(dst, srcq)
-    except Exception:
-        return img
-    warped = src.transform((W, H), Image.PERSPECTIVE, c, Image.BICUBIC)
-    mask = Image.new("L", (W, H), 0)
-    ImageDraw.Draw(mask).polygon(dst, fill=255)
-    img = Image.composite(warped, img, mask)
+    if warp:
+        src, _ = _photo_image(scene)
+        sw, sh = src.size
+        srcq = [(0, 0), (sw, 0), (sw, sh), (0, sh)]
+        try:
+            c = _coeffs(dst, srcq)
+        except Exception:
+            return img
+        warped = src.transform((W, H), Image.PERSPECTIVE, c, Image.BICUBIC)
+        mask = Image.new("L", (W, H), 0)
+        ImageDraw.Draw(mask).polygon(dst, fill=255)
+        img = Image.composite(warped, img, mask)
     cr = scene.photo.get("credit")
     if cr and k > 0.9:
         d = ImageDraw.Draw(img)

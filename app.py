@@ -341,6 +341,30 @@ class App(tk.Tk):
         row2(7, "Search The Met (artworks)", "src_met")
         row2(8, "Search the Smithsonian", "src_smithsonian")
         row2(9, "Smithsonian key (free, api.data.gov)", "si_api_key", "entry", 24)
+        ttk.Label(f, text="Animation", style="H.TLabel").grid(row=10, column=3, sticky="w", padx=(30, 0),
+                                                              pady=(10, 0))
+        ttk.Label(f, text="Renderer").grid(row=11, column=3, sticky="w", padx=(30, 0))
+        self.v["renderer"] = tk.StringVar(value=self.s.get("renderer", "auto"))
+        ttk.Combobox(f, values=["auto", "gpu", "cpu"], textvariable=self.v["renderer"], width=8,
+                     state="readonly").grid(row=11, column=4, sticky="w", padx=6)
+        ttk.Label(f, text="Between scenes").grid(row=12, column=3, sticky="w", padx=(30, 0))
+        self.v["transitions"] = tk.StringVar(value=self.s.get("transitions", "whip"))
+        ttk.Combobox(f, values=["whip", "fade", "cut"], textvariable=self.v["transitions"], width=8,
+                     state="readonly").grid(row=12, column=4, sticky="w", padx=6)
+        row2(13, "Camera cuts on long lines", "camera_cuts")
+        ttk.Label(f, text="3D models (free CC0)", style="H.TLabel").grid(row=14, column=3, sticky="w",
+                                                                        padx=(30, 0), pady=(10, 0))
+        mb = ttk.Frame(f)
+        mb.grid(row=15, column=3, columnspan=2, sticky="w", padx=(30, 0))
+        ttk.Button(mb, text="Open my models folder", command=self.open_models).pack(side="left")
+        ttk.Button(mb, text="Rescan", command=self.rescan_models).pack(side="left", padx=4)
+        ttk.Button(mb, text="Get free packs…", command=self.model_sites).pack(side="left")
+        self.models_info = tk.StringVar(value="")
+        ttk.Label(f, textvariable=self.models_info, foreground="#666").grid(row=16, column=3, columnspan=2,
+                                                                           sticky="w", padx=(30, 0))
+        row2(17, "Search Poly Pizza for missing objects", "models_online")
+        row2(18, "Poly Pizza API key (free)", "polypizza_key", "entry", 24)
+        row2(19, "Also allow CC-BY models (credited)", "models_allow_ccby")
         ttk.Label(f, text="ComfyUI (optional: AI pictures for slides the 3D kit can't show)",
                   style="H.TLabel").grid(row=17, column=0, columnspan=3, sticky="w", pady=(10, 0))
         row(18, "Use ComfyUI for", "comfy_mode", "combo", ["off", "flagged", "all"], 10)
@@ -351,6 +375,30 @@ class App(tk.Tk):
         ttk.Button(f, text="Browse…", command=lambda: self._browse("studiolab_path", folder=True)).grid(
             row=21, column=2)
         ttk.Button(f, text="Save settings", command=self.save_all).grid(row=22, column=1, sticky="w", pady=10)
+
+    def open_models(self):
+        from vid3d import lib3d
+        os.makedirs(lib3d.FOLDER, exist_ok=True)
+        open_path(lib3d.FOLDER)
+
+    def rescan_models(self):
+        def job():
+            from vid3d import lib3d
+            return len(lib3d.build_index(self.log))
+
+        def done(n):
+            self.models_info.set(f"{n} models in your library")
+            self.log(f"3D model library: {n} models")
+        self.run_bg(job, done)
+
+    def model_sites(self):
+        if messagebox.askyesno("Free 3D models", "Open the free CC0 model sites?\n\nKenney, Quaternius and Poly Pizza "
+                               "(CC0 filter). Download packs (.zip is fine) into your models folder, then press "
+                               "Rescan. CC0 models are free for monetized videos, no credit needed."):
+            for u in ("https://kenney.nl/assets/category:3D", "https://quaternius.com/",
+                      "https://poly.pizza/search?license=CC0"):
+                webbrowser.open(u)
+            self.open_models()
 
     def _browse(self, key, folder=False):
         p = filedialog.askdirectory() if folder else filedialog.askopenfilename(filetypes=[("Workflow", "*.json")])
@@ -375,6 +423,14 @@ class App(tk.Tk):
         t.insert("end", "\nWHERE: " + ", ".join(scenes.WHERE) + "\n")
         t.insert("end", "ACTION: " + ", ".join(scenes.ACTIONS) + "\n")
         t.insert("end", "CAMERA: " + ", ".join(scenes.CAMERAS) + "\n")
+        from vid3d import particles
+        t.insert("end", "\nEFFECTS (on an object: \"effect\": \"smoke\"; for the whole scene: \"effects\": [\"rain\"])\n")
+        for k, v in particles.EFFECTS.items():
+            t.insert("end", f"  {k}: {v}\n")
+        t.insert("end", '\nPeople can interact: {"model": "scientist", "action": "walk_to", "to": "astronaut"}, '
+                        '"point_at", "talk", "look_at", "wave". 3D words: {"model": "text", "text": "1969"}.\n'
+                        'Anything else ("giraffe", "piano") is looked up in your models3d folder (and Poly Pizza '
+                        'if turned on).\nThings appear when the narration names them.\n')
         t.insert("end", '\nExample:\n{"type": "world", "env": "moon", "camera": "orbit", "objects": [\n'
                         '  {"model": "lander", "where": "center"},\n'
                         '  {"model": "astronaut", "where": "left", "action": "walk", "label": "Neil Armstrong"},\n'
@@ -614,11 +670,21 @@ class App(tk.Tk):
             llm = Ollama(self.s.get("ollama_url"))
             self.log("Ollama: " + ("running" if llm.is_up() else "not running (it starts when needed)"))
             from vid3d.frames import preview
+            from vid3d import engine, lib3d
             import time
+            engine.set_backend(self.s.get("renderer", "auto"))
+            engine.BACKEND["failed"] = ""
+            preview({"env": "studio", "objects": [{"model": "cube"}]}, None, 320, 180)
             t = time.time()
             preview({"env": "moon", "objects": [{"model": "lander"}, {"model": "astronaut", "where": "left"}]},
                     None, 960, 540)
-            self.log(f"3D drawing test: OK ({time.time() - t:.2f} s per preview frame)")
+            if engine.BACKEND["last"] == "gpu":
+                self.log(f"3D drawing: graphics card ✓ {engine.BACKEND['info']} ({time.time() - t:.2f} s per frame)")
+            else:
+                self.log(f"3D drawing: CPU ({time.time() - t:.2f} s per frame)"
+                         + (f" — graphics card not used: {engine.BACKEND['failed'][:200]}"
+                            if engine.BACKEND["failed"] else ""))
+            self.log(f"3D model library: {lib3d.count()} models")
             self.log(f"CPU cores: {os.cpu_count()}")
         self.run_bg(job)
 

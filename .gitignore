@@ -11,3 +11,5 @@ music/*
 fonts/*
 !fonts/README.txt
 crash.log
+models3d/*
+!models3d/README.txt

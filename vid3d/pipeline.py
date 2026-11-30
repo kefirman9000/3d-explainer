@@ -20,6 +20,9 @@ DEFAULTS = {
     "voice": "kokoro:af_heart", "voice_style": "documentary", "tts_speed": 1.0, "device": "auto", "cloud": {},
     "openai_style": "", "clone_sample": "", "smart_reading": True, "emphasis": True, "smart_pacing": True,
     "voice_polish": "clean", "pronunciations": {},
+    "renderer": "auto",        # auto (graphics card if it works) | gpu | cpu
+    "transitions": "whip",     # whip (whip pans, zoom-throughs between sections) | fade | cut
+    "camera_cuts": True,       # long lines get 2-3 shots (wide, close-up, another angle)
     "resolution": "1080p", "fps": 30, "quality": "high", "theme": "Clean", "workers": 0, "encoder": "auto",
     "lead_in": 0.35, "pause_after": 0.5, "fade": 0.3,
     "music": "builtin:calm_pad", "music_volume": 0.10, "studiolab_path": "", "duck_music": True,
@@ -29,6 +32,8 @@ DEFAULTS = {
     "picture_style": "mixed",  # mixed | framed (on an easel in the 3D scene) | full (whole screen, slow zoom)
     "wiki_images": True, "photo_allow_sa": False, "photo_people": True, "credits_on_screen": True,
     "src_nasa": True, "src_openverse": True, "src_smithsonian": True, "src_met": True, "si_api_key": "",
+    "models_online": False,    # search poly.pizza for objects the kit and your models3d folder don't have
+    "polypizza_key": "", "models_allow_ccby": False,
     "comfy_mode": "off",      # off | flagged (slides marked needs_real_image) | all
     "comfy_url": "http://127.0.0.1:8188", "comfy_workflow": "", "wan_workflow": "",
     "audience": "curious adults", "tone": "friendly, clear, a little funny", "language": "English",
@@ -122,6 +127,12 @@ def word_times(text, start, end):
     return out
 
 
+def cues_for(text, start, end):
+    """[(seconds, word, ends a sentence)] for a line: when the narrator says each word."""
+    return [(round(a, 2), re.sub(r"[^\w'-]", "", w.lower()), 1 if re.search(r"[.!?][\"')]*$", w) else 0)
+            for a, b, w in word_times(text, start, end)]
+
+
 def caption_groups(wt, max_words=3):
     """Word timings -> short caption groups for Shorts."""
     out, cur = [], []
@@ -177,7 +188,8 @@ def render_segment(job):
     """Runs in a worker process: draws every frame of one slide and encodes it. Returns the mp4 path."""
     from .frames import render_frame
     from .scenes import Scene
-    from . import overlay
+    from . import overlay, engine
+    engine.set_backend(job.get("renderer", "auto"))
     out, W, H, fps = job["out"], job["W"], job["H"], job["fps"]
     if os.path.isfile(out) and os.path.getsize(out) > 1000:
         return out
@@ -195,7 +207,8 @@ def render_segment(job):
                 for i in range(n):
                     t = i / fps
                     img = render_frame(sc, t, W, H, job["slide"], job["theme"], job["ss"], words, job.get("watermark", ""),
-                                       True, job.get("fade_in", 0), job.get("fade_out", 0))
+                                       True, job.get("fade_in", 0), job.get("fade_out", 0), job.get("trans_in"),
+                                       job.get("trans_out"))
                     p.stdin.write(img.tobytes())
             p.stdin.close()
             err = p.stderr.read().decode("utf-8", "replace")
@@ -478,6 +491,18 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
             with open(os.path.join(out_dir, "picture_licenses.txt"), "w", encoding="utf-8") as f:
                 f.write(picture_license_text(credits, s))
 
+    # ---- 3D models from your library / Poly Pizza for things the built-in kit doesn't have
+    model_credits = []
+    try:
+        model_credits = prepare_models(slides, s, log, check)
+    except Cancelled:
+        raise
+    except Exception as e:
+        log(f"  3D model library skipped: {str(e)[:160]}")
+
+    # ---- which renderer: test the graphics card once here
+    renderer = check_renderer(s.get("renderer", "auto"), log)
+
     # ---- frames
     theme = s.get("theme", "Clean")
     jobs = []
@@ -488,20 +513,26 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
         if short:
             st, en = spans[i]
             words = caption_groups(word_times(sl["narration"], st, en))
-        spec = sl.get("scene") or {}
+        spec = dict(sl.get("scene") or {})
+        st, en = spans[i]
+        spec["_cues"] = cues_for(sl["narration"], st, en)
+        spec["_cuts"] = bool(s.get("camera_cuts", True))
+        tr_in, tr_out = transition_pair(slides, i, s.get("transitions", "whip"))
         image, credit = images.get(i), ""
         ph = sl.get("photo") or {}
         if ph.get("_path") and os.path.isfile(ph["_path"]) and not image and s.get("pictures", "some") != "off":
             spec, image, credit = photo_layout(spec, ph, s, n_photo)
             n_photo += 1
         key = _h(spec, sub, durs[i], W, H, fps, ss, theme, words, s.get("watermark"), image, credit, i == 0,
-                 i == len(slides) - 1, enc, "v1")
+                 i == len(slides) - 1, enc, renderer, tr_in, tr_out, "v2")
         jobs.append({"spec": spec, "slide": sub, "dur": durs[i], "W": W, "H": H, "fps": fps, "ss": ss, "theme": theme,
                      "out": os.path.join(cache, f"seg_{key}.mp4"), "encoder": enc, "seed": i, "words": words,
                      "watermark": s.get("watermark", ""), "image": image, "credit": credit,
+                     "renderer": renderer, "trans_in": tr_in, "trans_out": tr_out,
                      "fade_in": s["fade"] if i == 0 else 0, "fade_out": s["fade"] if i == len(slides) - 1 else 0})
     todo = [j for j in jobs if not (os.path.isfile(j["out"]) and os.path.getsize(j["out"]) > 1000)]
-    workers = int(s.get("workers") or 0) or max(1, min(8 if enc == "nvenc" else 12, (os.cpu_count() or 2) - 1))
+    workers = int(s.get("workers") or 0) or max(1, min(5 if renderer == "gpu" else (8 if enc == "nvenc" else 12),
+                                                       (os.cpu_count() or 2) - 1))
     log(f"Animating {len(todo)} of {len(jobs)} slides in 3D ({workers} at a time)…")
     done = [0]
     t1 = time.time()
@@ -551,6 +582,8 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
         f.write(project.get("title", "") + "\n\n" + youtube_description(project, None if short else chapters, credit))
         if credits:
             f.write("\nPictures:\n" + "\n".join(c.split(": ", 1)[-1] for c in credits) + "\n")
+        if model_credits:
+            f.write("\n3D models:\n" + "\n".join(model_credits) + "\n")
     result = {"video": out, "srt": srt, "description": desc_path, "length": total, "shorts": []}
 
     if s.get("make_thumbnail", True):
@@ -572,6 +605,89 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
     prog(1.0)
     log(f"Done in {fmt_ts(time.time() - t0)}: {out}")
     return result
+
+
+def scene_model_names(spec):
+    """Every object name a scene asks for."""
+    spec = spec or {}
+    out = []
+    for key in ("objects", "items", "steps", "events"):
+        for o in spec.get(key) or []:
+            if isinstance(o, dict) and o.get("model"):
+                out.append(str(o["model"]))
+            elif isinstance(o, str) and key == "objects":
+                out.append(o)
+    if spec.get("model"):
+        out.append(str(spec["model"]))
+    return out
+
+
+def prepare_models(slides, s, log=print, check=None):
+    """Find (and with Poly Pizza on, download) models the built-in kit lacks. Returns credit lines (CC-BY)."""
+    from . import lib3d, models as MD
+    lib3d.SETTINGS.update({"key": s.get("polypizza_key", ""), "online": bool(s.get("models_online")),
+                           "allow_ccby": bool(s.get("models_allow_ccby"))})
+    if os.path.isdir(lib3d.FOLDER):
+        lib3d.build_index(lambda m: None)
+    credits, done = [], set()
+    for sl in slides:
+        for name in scene_model_names(sl.get("scene")):
+            key = name.strip().lower()
+            if not key or key in done or key in ("text", "3d_text", "words", "number"):
+                continue
+            done.add(key)
+            got = MD.resolve_any(name)
+            if not got and lib3d.SETTINGS["online"]:
+                if check:
+                    check()
+                p = lib3d.online_find(name, log)
+                got = "lib:" + os.path.relpath(p, lib3d.FOLDER) if p else None
+            if got and got.startswith("lib:"):
+                c = lib3d.credit_for(os.path.join(lib3d.FOLDER, got[4:]))
+                if c and c not in credits:
+                    credits.append(c)
+    n = lib3d.count()
+    if n:
+        log(f"3D model library: {n} models" + (" (+ Poly Pizza)" if lib3d.SETTINGS["online"] else ""))
+    return credits
+
+
+def transition_pair(slides, i, mode="whip"):
+    """How slide i comes in and goes out. Inside a section: a whip pan; into a new section: a zoom-through."""
+    if mode == "cut":
+        return None, None
+    n = len(slides)
+
+    def kind(j):  # transition between slide j-1 and slide j
+        if j <= 0 or j >= n:
+            return None
+        if mode == "fade":
+            return {"kind": "fade", "dur": 0.25}
+        new_sec = slides[j].get("section") != slides[j - 1].get("section")
+        return {"kind": "zoom" if new_sec else "whip", "dur": 0.32 if new_sec else 0.28, "dir": 1 if j % 2 else -1}
+    return kind(i), kind(i + 1)
+
+
+def check_renderer(mode, log=print):
+    """'gpu' if the graphics card renders a test scene, else 'cpu' (with the reason in the log)."""
+    from . import engine
+    if mode == "cpu":
+        log("Drawing 3D on the CPU (Settings › Renderer)")
+        return "cpu"
+    engine.set_backend(mode)
+    engine.BACKEND["failed"] = ""
+    try:
+        from .frames import preview
+        preview({"env": "studio", "objects": [{"model": "cube"}]}, None, 320, 180)
+    except Exception as e:
+        engine.BACKEND["failed"] = engine.BACKEND["failed"] or str(e)
+    if engine.BACKEND["last"] == "gpu":
+        log(f"Drawing 3D on the graphics card: {engine.BACKEND['info']}")
+        check_renderer.last = "gpu"
+        return "gpu"
+    check_renderer.last = "cpu"
+    log("Drawing 3D on the CPU (graphics card not available: " + (engine.BACKEND["failed"] or "?")[:160] + ")")
+    return "cpu"
 
 
 def photo_layout(spec, ph, s, k=0):
@@ -740,8 +856,16 @@ def make_shorts(project, slides, voices, durs, spans, s, out_dir, cache, enc, fp
             st, en = spans[i]
             words = caption_groups(word_times(sl["narration"], st, en))
             sub = {"caption": sl.get("caption", ""), "section": "", "_first_in_section": False}
-            key = _h(sl.get("scene"), sub, durs[i], W, H, fps, ss, theme, words, "short", enc, "v1")
-            jobs.append({"spec": sl.get("scene") or {}, "slide": sub, "dur": durs[i], "W": W, "H": H, "fps": fps,
+            spec = dict(sl.get("scene") or {})
+            spec["_cues"] = cues_for(sl["narration"], st, en)
+            spec["_cuts"] = bool(s.get("camera_cuts", True))
+            tr_in = {"kind": "whip", "dur": 0.28, "dir": 1 if i % 2 else -1} if i > a else None
+            tr_out = {"kind": "whip", "dur": 0.28, "dir": -1 if i % 2 else 1} if i < b - 1 else None
+            key = _h(spec, sub, durs[i], W, H, fps, ss, theme, words, "short", enc, tr_in, tr_out,
+                     s.get("renderer"), "v2")
+            jobs.append({"spec": spec, "slide": sub, "dur": durs[i], "W": W, "H": H, "fps": fps,
+                         "renderer": check_renderer.last if hasattr(check_renderer, "last") else "auto",
+                         "trans_in": tr_in, "trans_out": tr_out,
                          "ss": ss, "theme": theme, "out": os.path.join(cache, f"sseg_{key}.mp4"), "encoder": enc,
                          "seed": i, "words": words, "watermark": s.get("watermark", ""),
                          "fade_in": 0, "fade_out": 0.25 if i == b - 1 else 0})

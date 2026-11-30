@@ -15,7 +15,7 @@ net.use_system_certificates()  # antivirus HTTPS scanning (e.g. Bitdefender) oth
 
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VERSION_FILE = os.path.join(APP_DIR, "version.json")
-KEEP = {"settings.json", "projects", "output", "voices", ".venv", "tools", "version.json", "fonts", "music", "releases",
+KEEP = {"settings.json", "projects", "output", "models3d", "voices", ".venv", "tools", "version.json", "fonts", "music", "releases",
         "batch.json", "uploads.json", "youtube_token.json", "crash.log"}
 RELEASE_TAG = "[release]"  # commits that only add download files; not an app update
 

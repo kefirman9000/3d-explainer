@@ -13,6 +13,7 @@ compare, big_number, title. See TYPES below for their fields.
 import copy
 import math
 import random
+import re
 
 import numpy as np
 
@@ -22,6 +23,10 @@ from .engine import (Camera, Look, merge, box, rounded_box, cylinder, disc, extr
 from .earth import earth_mesh, find_place, point_on_globe
 
 PALETTE = MD.PALETTE
+_STOP = set("the and for are was its his her one two new old but not you all any can had has him how may now our out "
+            "own say she too use who why yes yet get got let put see set way day big top end try ask this that with "
+            "from were they their there which what when where would could should about into than then them these "
+            "those have been also more most other such only over very some many much just like".split())
 
 WHERE = {
     "center": (0, 0, 0), "middle": (0, 0, 0), "left": (-2.4, 0, 0), "right": (2.4, 0, 0), "front": (0, 0, 1.6),
@@ -31,8 +36,9 @@ WHERE = {
 }
 AUTO_SLOTS = ["center", "left", "right", "back_left", "back_right", "front_left", "front_right", "back", "far_left",
               "far_right"]
-ACTIONS = ["none", "spin", "bob", "pulse", "drive", "walk", "fly", "launch", "orbit", "fall", "grow", "shake",
-           "turn"]
+ACTIONS = ["none", "spin", "bob", "pulse", "drive", "walk", "run", "fly", "launch", "orbit", "fall", "grow", "shake",
+           "turn", "explode", "walk_to", "point_at", "talk", "look_at", "wave"]
+TARGETED = ("walk_to", "point_at", "talk", "look_at", "wave")
 # models that face +x natively (vehicles, animals) vs +z (people, signs)
 SIDEWAYS = {"car", "truck", "bus", "train", "police_car", "bicycle", "dog", "cat", "cow", "horse", "bird", "fish",
             "whale", "dinosaur", "elephant", "helicopter", "ship"}
@@ -97,12 +103,17 @@ class Obj:
         self.model, self.pos, self.rot, self.scale = model, np.array(pos, np.float32), rot, scale
         self.action, self.appear, self.label, self.color = action or "none", appear, label or "", color
         self.shadow, self.focus, self.meshes_fn, self.pop = shadow, focus, meshes_fn, pop
+        self.target = None      # another Obj (walk_to, point_at, talk, look_at)
+        self.act_at = None      # when a timed action starts (launch, explode, drive...)
+        self.pose = None        # people: pose for this frame (set by the scene)
         self._static = None
         self._checked = False
 
     def base_meshes(self, t):
         if self.meshes_fn:
             return self.meshes_fn(t)
+        if self.model in MD.PEOPLE_STYLE:
+            return MD.person(self.model, t, self.color, self.pose)
         if not self._checked:
             a = MD.build(self.model, 0.0, self.color)
             b = MD.build(self.model, 0.77, self.color)
@@ -138,6 +149,10 @@ class Scene:
         self.fixed_target = False
         self.cam_mode = (self.spec.get("camera") or "").lower()
         self.dyn = []               # callables (t) -> [Mesh] for type-specific moving parts
+        raw = [c for c in (self.spec.get("_cues") or []) if isinstance(c, (list, tuple)) and len(c) >= 2]
+        self.cues = [(float(c[0]), str(c[1])) for c in raw if c[1]]
+        self.sentence_ends = [float(c[0]) for c in raw if len(c) > 2 and c[2]]
+        self.effects = []           # (name, anchor fn(t) -> (x, y, z), start, seed, scale)
         getattr(self, "_build_" + self.kind)()
         if not self.look:
             self._set_env(self.env_name)
@@ -149,6 +164,30 @@ class Scene:
             self.cam_mode = random.Random(seed * 7 + len(str(spec))).choice(["orbit", "push", "rise", "pan", "orbit"])
         if not self.fixed_target:
             self._frame_focus()
+        self._setup_effects()
+        self.shots = self._plan_shots() if self.spec.get("_cuts", True) else []
+
+    # ------------------------------------------------------------ narration cues
+    def cue(self, *terms, default=None):
+        """When the narrator first says one of these words or names (seconds), else default."""
+        if not self.cues:
+            return default
+        words = []
+        for t in terms:
+            for w in re.findall(r"[\w'-]+", str(t or "").lower()):
+                if len(w) >= 3 and w not in _STOP:
+                    words.append(w)
+        if not words:
+            return default
+        best = None
+        for at, w in self.cues:
+            for q in words:
+                if w == q or (len(q) >= 4 and (w.startswith(q[:max(4, len(q) - 2)]) or q.startswith(w)) and
+                              len(w) >= 4):
+                    if best is None or at < best:
+                        best = at
+                    break
+        return default if best is None else max(0.1, best - 0.3)
 
     # ------------------------------------------------------------ helpers
     def _set_env(self, name):
@@ -250,12 +289,14 @@ class Scene:
         lt = t - o.appear
         if lt < 0 and not full:
             return []
-        base = o.base_meshes(max(0.0, t))
         pos = o.pos.copy()
         rot = [0.0, float(o.rot), 0.0]
         sc = o.scale
-        a = "none" if still and o.action in ("walk", "launch", "fall", "grow", "orbit") else o.action
+        moving = ("walk", "run", "launch", "fall", "grow", "orbit", "walk_to", "drive", "fly", "explode")
+        a = "none" if still and o.action in moving else o.action
         d = self.dur
+        start = o.act_at if o.act_at is not None else o.appear
+        o.pose = None
         if a == "spin":
             rot[1] += t * 45
         elif a == "turn":
@@ -266,21 +307,23 @@ class Scene:
             sc = sc * (1 + 0.07 * math.sin(t * 4))
         elif a == "shake":
             rot[2] += 6 * math.sin(t * 25) * max(0, math.sin(t * 2))
-        elif a in ("drive", "walk"):
-            k = t / d
-            span = 9.0 if a == "drive" else 2.0
+        elif a in ("drive", "walk", "run"):
+            k = max(0.0, t - start) / max(0.5, d - start)
+            span = {"drive": 9.0, "walk": 2.4, "run": 5.0}[a]
             pos[0] = o.pos[0] - span / 2 + span * k
             rot[1] = 0.0 if o.model in SIDEWAYS else 90.0
+            o.pose = "walk" if a == "walk" else "run"
         elif a == "fly":
-            k = t / d
+            k = max(0.0, t - start) / max(0.5, d - start)
             pos[0] = -7 + 14 * k
             pos[1] = max(o.pos[1], 2.2) + 0.3 * math.sin(t * 1.5)
-            rot[1] = 0.0 if o.model in SIDEWAYS or o.model == "plane" else 90.0
-            if o.model == "plane":
-                rot[1] = 0.0
+            rot[1] = 0.0 if (o.model in SIDEWAYS or o.model == "plane") else 90.0
         elif a == "launch":
-            k = max(0.0, t / d - 0.25)
+            st = o.act_at if o.act_at is not None else d * 0.25
+            k = max(0.0, t - st) / max(1.0, d - st)
             pos[1] += 9 * k ** 2
+            if k > 0:
+                rot[2] += 1.5 * math.sin(t * 40) * min(1.0, k * 8)
         elif a == "orbit":
             R = max(1.2, float(np.linalg.norm(o.pos[[0, 2]])))
             ang = t * 0.6 + math.atan2(o.pos[2], o.pos[0])
@@ -292,16 +335,47 @@ class Scene:
         elif a == "grow":
             k = ease(min(1.0, max(0.0, lt) / max(1.0, d * 0.6)))
             sc = (sc[0], sc[1] * (0.1 + 0.9 * k), sc[2]) if np.ndim(sc) else (sc, sc * (0.1 + 0.9 * k), sc)
+        elif a == "explode":
+            st = o.act_at if o.act_at is not None else d * 0.5
+            if t >= st + 0.05:
+                return []  # gone: the explosion effect takes over
+            rot[2] += 4 * math.sin(t * 30) * max(0.0, 1 - (st - t))
+        elif a in ("walk_to", "point_at", "talk", "look_at", "wave"):
+            tgt = o.target.pos if o.target is not None else o.pos + np.array([2.0, 0, 0], np.float32)
+            if a == "walk_to":
+                d0 = tgt - o.pos
+                dist0 = float(np.linalg.norm(d0[[0, 2]]))
+                stop = tgt - d0 / max(dist0, 1e-6) * min(1.0, dist0 * 0.5)
+                travel = float(np.linalg.norm((stop - o.pos)[[0, 2]]))
+                T = float(np.clip(travel / 1.3, 0.8, max(1.0, d * 0.6)))
+                t0 = start + 0.3
+                k = min(1.0, max(0.0, (t - t0) / T))
+                pos = o.pos + (stop - o.pos) * ease(k) if not still else o.pos.copy()
+                if 0 < k < 1:
+                    dv = stop - o.pos
+                    o.pose = "walk"
+                else:
+                    dv = tgt - pos
+                    o.pose = None if k <= 0 else ("talk" if (o.target is not None and o.target.model in
+                                                            MD.PEOPLE_STYLE) else "point")
+            else:
+                dv = tgt - pos
+                o.pose = {"point_at": "point", "talk": "talk", "wave": "wave", "look_at": None}[a]
+            if abs(dv[0]) + abs(dv[2]) > 1e-3:
+                ang = math.degrees(math.atan2(float(dv[0]), float(dv[2])))
+                rot[1] = ang - 90.0 if o.model in SIDEWAYS else ang
         if o.pop and not full and a not in ("fall",):
             k = ease_back(min(1.0, lt / 0.45))
             if k < 0.999:
                 sc = tuple(np.array(sc if np.ndim(sc) else (sc, sc, sc)) * max(0.001, k))
+        base = o.base_meshes(max(0.0, t))
         out = []
         for m in base:
             mm = m.moved(pos, tuple(rot), sc)
             if not o.shadow:
                 mm.shadow = False
             out.append(mm)
+        o._last_pos = pos
         return out
 
     # ------------------------------------------------------------ public
@@ -318,6 +392,8 @@ class Scene:
                                min(1.0, (t - o.appear - 0.35) / 0.4)))
         for fn in self.dyn:
             meshes += [m for m in fn(t) if m is not None]
+        if self.effects:
+            meshes += self._effect_meshes(t)
         for fn in self.extra_labels:
             r = fn(t)
             if r:
@@ -325,7 +401,17 @@ class Scene:
         return meshes, self.camera(t), self.look, labels
 
     def camera(self, t):
-        k = ease(t / self.dur)
+        if self.shots:
+            idx = max(i for i, (c, _) in enumerate(self.shots) if c <= t)
+            c0, shot = self.shots[idx]
+            c1 = self.shots[idx + 1][0] if idx + 1 < len(self.shots) else self.dur
+            if shot is not None:
+                return self._shot_camera(shot, t, c0, c1)
+            return self._main_camera(t, c1)
+        return self._main_camera(t, self.dur)
+
+    def _main_camera(self, t, span):
+        k = ease(t / max(0.5, span))
         tg, dist, el, az = self.target.copy(), self.dist, self.base_elev, self.base_azim
         m = self.cam_mode
         if m == "orbit":
@@ -342,7 +428,7 @@ class Scene:
             tg = tg + np.array([-0.9 + 1.8 * k, 0, 0], np.float32)
             az += -8 + 16 * k
         elif m == "fly":
-            kk = ease_out(min(1.0, t / max(2.5, self.dur * 0.6)))
+            kk = ease_out(min(1.0, t / max(2.5, span * 0.6)))
             dist *= 2.2 - 1.2 * kk
             el = 40 - 26 * kk
             az += 50 * (1 - kk)
@@ -358,7 +444,8 @@ class Scene:
             el += 1.5 * math.sin(t * 0.18)
         for o in self.objs:
             if o.action == "launch" and o.focus:
-                rise = 9 * max(0.0, t / self.dur - 0.25) ** 2
+                st = o.act_at if o.act_at is not None else self.dur * 0.25
+                rise = 9 * (max(0.0, t - st) / max(1.0, self.dur - st)) ** 2
                 tg = tg + np.array([0, 0.55 * rise, 0], np.float32)
                 break
         fov = 38.0
@@ -366,42 +453,67 @@ class Scene:
 
     # ------------------------------------------------------------ builders
     def _build_world(self):
+        from . import particles
         objs = self.spec.get("objects") or []
         if isinstance(objs, dict):
             objs = [objs]
         if not objs and self.spec.get("model"):
             objs = [{"model": self.spec["model"], "label": self.spec.get("label", "")}]
         used = {}
-        n_main = 0
         items = []
         for i, od in enumerate(objs[:9]):
             if isinstance(od, str):
                 od = {"model": od}
             if not isinstance(od, dict):
                 continue
-            name = MD.resolve(od.get("model") or od.get("name") or "")
+            raw = str(od.get("model") or od.get("name") or "")
+            if raw.lower() in ("text", "3d_text", "words", "number") or (od.get("text") and not raw):
+                name = "text"
+            else:
+                name = MD.resolve_any(raw)
             if not name:
                 continue
             where = (od.get("where") or od.get("position") or "").lower().replace(" ", "_").replace("-", "_")
             if where not in WHERE:
-                where = next((s for s in AUTO_SLOTS if s not in used), "back")
+                where = next((s_ for s_ in AUTO_SLOTS if s_ not in used), "back")
             count = int(max(1, min(12, _num(od.get("count", 1), 1))))
-            items.append((name, where, count, od))
+            items.append((name, where, count, od, raw))
             used[where] = used.get(where, 0) + 1
         slot_seen = {}
         appear_i = 0
-        total = sum(c for _, _, c, _ in items) or 1
-        for name, where, count, od in items:
+        total = len(items) or 1
+        by_item = []
+        for name, where, count, od, raw in items:
             base = np.array(WHERE[where], np.float32)
             k0 = slot_seen.get(where, 0)
             slot_seen[where] = k0 + count
             size = float(np.clip(_num(od.get("size", 1.0), 1.0), 0.2, 4.0))
-            action = (od.get("action") or "none").lower()
+            action = (od.get("action") or "none").lower().replace(" ", "_")
             if action not in ACTIONS:
                 action = "none"
             if action == "none" and name in FLYERS and where.startswith("sky"):
                 action = "fly" if name != "satellite" else "bob"
             far = where.startswith("far") or where.startswith("sky")
+            # it appears when the narrator names it (the first thing is there from the start)
+            names = [od.get("label", ""), raw, name if not name.startswith("lib:") else ""]
+            names += [k for k, v in MD.ALIASES.items() if v == name][:12]
+            if od.get("appear") is not None:
+                appear = float(_num(od.get("appear"), 0.3))
+            elif appear_i == 0:
+                appear = 0.25
+            else:
+                appear = self.cue(*names, default=self._stagger(appear_i, total))
+                appear = min(appear, self.dur * 0.8)
+            act_at = None
+            if action in ("launch", "explode", "drive", "fly", "walk_to"):
+                act_words = od.get("act_on") or {
+                    "launch": "launch launched lift liftoff blast", "explode": "explode exploded explosion blew boom",
+                    "drive": "drive drove drives", "fly": "fly flew flight flies", "walk_to": "walk walked goes went",
+                }.get(action, "")
+                act_at = self.cue(act_words, default=None)
+                if act_at is not None:
+                    act_at = max(act_at, appear + 0.2)
+            first = None
             for j in range(count):
                 off = np.zeros(3, np.float32)
                 kk = k0 + j
@@ -410,22 +522,159 @@ class Scene:
                     rad = 0.95 * math.sqrt(kk) * size
                     off = np.array([rad * math.cos(ang), 0, rad * math.sin(ang) * 0.7], np.float32)
                 pos = base + off
-                turn = 0.0
                 if name in SIDEWAYS:
                     turn = -25.0 if pos[0] < -0.5 else (205.0 if pos[0] > 0.5 else -30.0)
                 else:
                     turn = 25.0 if pos[0] < -0.5 else (-25.0 if pos[0] > 0.5 else 0.0)
                 turn = float(_num(od.get("turn", turn), turn))
                 scale = size * (2.2 if far and not where.startswith("sky") else 1.0)
-                appear = float(_num(od.get("appear"), -1)) if od.get("appear") is not None else \
-                    self._stagger(appear_i, total)
-                appear_i += 1
-                self.objs.append(Obj(name, pos, turn, scale, action, appear, od.get("label", "") if j == 0 else "",
-                                     od.get("color"), shadow=not where.startswith("sky"),
-                                     focus=not far and action not in ("fly", "drive")))
+                fn = None
+                if name == "text":
+                    fn = self._text_fn(str(od.get("text") or od.get("label") or raw or "?"), od.get("color"))
+                o = Obj(name, pos, turn, scale, action, appear + 0.12 * j,
+                        od.get("label", "") if j == 0 and name != "text" else "", od.get("color"),
+                        shadow=not where.startswith("sky"), focus=not far and action not in ("fly", "drive"),
+                        meshes_fn=fn)
+                o.act_at = act_at
+                self.objs.append(o)
+                first = first or o
+            appear_i += 1
+            by_item.append((first, od, raw, name))
+            eff = particles.resolve(od.get("effect") or "")
+            if first is not None and (eff or action in ("launch", "explode")):
+                self._attach_effect(first, eff, action)
+        # who walks to / points at / talks to whom
+        for o, od, raw, name in by_item:
+            if o is None or o.action not in TARGETED:
+                continue
+            want = str(od.get("to") or od.get("target") or "").lower().strip()
+            hit = None
+            for x, xod, r, n in by_item:
+                if x is None or x is o:
+                    continue
+                if want and (want in str(xod.get("label", "")).lower() or want in r.lower() or want == n):
+                    hit = x
+                    break
+            others = [x for x, _, _, _ in by_item if x is not None and x is not o]
+            o.target = hit or (others[0] if others else None)
+        for e in (self.spec.get("effects") or [])[:3]:
+            eff = particles.resolve(e if isinstance(e, str) else (e or {}).get("name", ""))
+            if eff:
+                at = self.cue(eff, default=0.3)
+                self.effects.append((eff, lambda t: (0.0, 0.0, 0.0), at, len(self.effects) + 3, 1.0))
         if not self.objs:
             self.objs.append(Obj("lightbulb", (0, 0, 0), 0, 1.0, "spin"))
         self._set_env(self.spec.get("env") or "studio")
+
+    def _text_fn(self, text, color=None):
+        from . import text3d
+        try:
+            m = text3d.text_mesh(text[:24], 1.0 if len(text) <= 8 else 0.7, 0.3, color or "#ef476f", shine=0.6)
+        except Exception:
+            m = None
+        if m is None:
+            return lambda t: MD.build("star", t)
+        w = float(m.v[:, 0].max() - m.v[:, 0].min())
+        if w > 4.5:
+            m = m.moved((0, 0, 0), (0, 0, 0), 4.5 / w)
+        return lambda t, m=m: [m]
+
+    def _attach_effect(self, o, eff, action):
+        """Effects that follow an object: smoke under a launch, an explosion where something was."""
+        if action == "launch":
+            st = o.act_at if o.act_at is not None else self.dur * 0.25
+            self.effects.append(("dust", lambda t, o=o: (float(o.pos[0]), 0.0, float(o.pos[2])), st, 11, 1.2))
+            self.effects.append(("smoke", lambda t, o=o: (float(o.pos[0]), 0.2, float(o.pos[2])), st, 12, 1.3))
+        if action == "explode":
+            st = o.act_at if o.act_at is not None else self.dur * 0.5
+            self.effects.append(("explosion", lambda t, o=o: (float(o.pos[0]), 0.0, float(o.pos[2])), st, 13,
+                                 max(0.6, float(np.max(o.scale)))))
+        if eff:
+            up = {"smoke": 1.4, "steam": 1.2, "sparks": 1.0, "sparkle": 0.9, "hearts": 1.6, "fireworks": 0.0,
+                  "confetti": 0.6, "dust": 0.0, "splash": 0.0, "bubbles": 0.6, "explosion": 0.0}.get(eff, 1.0)
+            st = o.act_at if (eff == "explosion" and o.act_at is not None) else o.appear + 0.3
+
+            def anchor(t, o=o, up=up):
+                p = getattr(o, "_last_pos", o.pos)
+                return (float(p[0]), float(p[1]) + up, float(p[2]))
+            self.effects.append((eff, anchor, st, 17 + len(self.effects), max(0.6, float(np.max(o.scale)))))
+
+    def _setup_effects(self):
+        """Automatic effects for some scene types (confetti on a big number, etc.)."""
+        from . import particles
+        if self.kind == "big_number" and not any(e[0] == "confetti" for e in self.effects):
+            self.effects.append(("confetti", lambda t: (0.0, 0.3, 0.0), 0.5, 21, 1.0))
+        if self.kind != "world":
+            for e in (self.spec.get("effects") or [])[:3]:
+                eff = particles.resolve(e if isinstance(e, str) else "")
+                if eff:
+                    tg = (float(self.target[0]), 0.0, float(self.target[2]))
+                    self.effects.append((eff, lambda t, tg=tg: tg, self.cue(eff, default=0.4),
+                                         31 + len(self.effects), 1.0))
+
+    def _effect_meshes(self, t):
+        from . import particles
+        out = []
+        for name, anchor, start, seed, scale in self.effects:
+            if t >= start:
+                try:
+                    out += particles.effect(name, t, anchor(t), start, seed, scale, self.dur)
+                except Exception:
+                    pass
+        return out
+
+    # ------------------------------------------------------------ camera shots
+    def _plan_shots(self):
+        """Long lines get 2-3 shots: the main move, a close-up of what's being talked about, another angle."""
+        if self.kind not in ("world", "compare") or self.dur < 7.0:
+            return []
+        focus = [o for o in self.objs if o.focus and (o.meshes_fn is None or o.model == "text")]
+        if not focus:
+            return []
+        n = 2 if self.dur < 12 else 3
+        cuts = []
+        ends = [e + 0.15 for e in self.sentence_ends if 2.5 < e < self.dur - 2.5]
+        for k in range(1, n):
+            want = self.dur * k / n
+            c = min(ends, key=lambda e: abs(e - want)) if ends else want
+            if abs(c - want) > self.dur / n * 0.45:
+                c = want
+            if (not cuts and c > 2.5) or (cuts and c - cuts[-1] > 2.5):
+                cuts.append(c)
+        if not cuts:
+            return []
+        rng = random.Random(self.seed * 13 + len(self.objs))
+        shots = [(0.0, None)]
+        kinds = ["close", "angle"] if rng.random() < 0.5 else ["angle", "close"]
+        for i, c in enumerate(cuts):
+            seen = [o for o in focus if o.appear <= c + 1.0]
+            subject = max(seen, key=lambda o: o.appear) if seen else focus[0]
+            shots.append((c, {"kind": kinds[i % 2], "subject": subject, "side": rng.choice([-1, 1]),
+                              "mode": rng.choice(["push", "orbit", "rise", "pull"])}))
+        return shots
+
+    def _shot_camera(self, shot, t, t0, t1):
+        k = ease((t - t0) / max(0.5, t1 - t0))
+        if shot["kind"] == "close":
+            o = shot["subject"]
+            ms = self._obj_meshes(o, t, full=True)
+            ms = [m for m in ms if len(m.v)]
+            if ms:
+                lo = np.min([m.v.min(axis=0) for m in ms], axis=0)
+                hi = np.max([m.v.max(axis=0) for m in ms], axis=0)
+            else:
+                lo, hi = o.pos - 0.5, o.pos + 1.5
+            c = (lo + hi) / 2
+            h = float(max(hi[1] - lo[1], (hi[0] - lo[0]) * 0.7, 0.6))
+            tg = np.array([c[0], lo[1] + h * 0.55, c[2]], np.float32)
+            dist = float(np.clip(h * 2.4 + 1.2, 2.2, self.dist * 0.75))
+            az = self.base_azim + shot["side"] * (18 + 14 * k)
+            return Camera.orbit(tg, dist * (1.05 - 0.08 * k), az, 8 + 6 * k, 36)
+        tg = self.target.copy()
+        az = self.base_azim + shot["side"] * (38 + 10 * k)
+        el = {"rise": 6 + 22 * k, "push": 18, "orbit": 14, "pull": 12}[shot["mode"]]
+        dist = self.dist * {"push": 1.05 - 0.15 * k, "pull": 0.9 + 0.15 * k}.get(shot["mode"], 1.0)
+        return Camera.orbit(tg, dist, az, el, 38)
 
     def _build_globe(self):
         self._set_env(self.spec.get("env") or "space")
@@ -453,12 +702,17 @@ class Scene:
         stops = [(p[0], p[1]) for p in points] or [(lat0, lon0)]
         start = stops[0][1] + 70
         seg = max(1.6, self.dur * 0.75 / len(stops))
+        # turn to each place when the narrator says it
+        when = []
+        for i, p in enumerate(points):
+            w = self.cue(p[2], default=i * seg) if i else 0.0
+            when.append(max(w, when[-1] + 1.2) if when else w)
 
         def spin(t):
             if not points:
                 return -(start - 70) - t * 8, -lat0 * 0.6
-            i = min(len(stops) - 1, int(t / seg))
-            k = ease(min(1.0, (t - i * seg) / min(1.4, seg * 0.8)))
+            i = max([j for j in range(len(when)) if when[j] <= t + 0.3] or [0])
+            k = ease(min(1.0, max(0.0, t + 0.3 - when[i]) / 1.3))
             la0, lo0 = (stops[i - 1] if i else (lat0 * 0.3, start))
             la1, lo1 = stops[i]
             d = (lo1 - lo0 + 540) % 360 - 180
@@ -472,7 +726,7 @@ class Scene:
             for i, (la, lo, _) in enumerate(points):
                 p = point_on_globe(la, lo, R, ry, tilt)
                 n = p / (np.linalg.norm(p) + 1e-9)
-                pop = ease_back(min(1.0, max(0.0, t - 0.8 - 0.3 * i) / 0.4))
+                pop = ease_back(min(1.0, max(0.0, t - when[i] - 0.8) / 0.4)) if i < len(when) else 1.0
                 if pop <= 0:
                     continue
                 top = C + n * (R + 0.35 * pop)
@@ -490,7 +744,7 @@ class Scene:
                 if not name or p[2] < R * 0.25:
                     continue
                 n = p / (np.linalg.norm(p) + 1e-9)
-                a = min(1.0, max(0.0, t - 1.1 - 0.3 * i) / 0.4)
+                a = min(1.0, max(0.0, t - (when[i] if i < len(when) else 0) - 1.1) / 0.4)
                 if a > 0:
                     out.append((tuple(C + n * (R + 0.4)), name, a))
             return out
@@ -528,7 +782,7 @@ class Scene:
             x = -width / 2 + i * gap
             col = self.spec.get("colors", PALETTE)[i % len(PALETTE)] if isinstance(self.spec.get("colors"),
                                                                                     list) else PALETTE[i % 10]
-            start = self._stagger(i, n, 0.3, min(1.6, self.dur * 0.3))
+            start = self.cue(lab, default=self._stagger(i, n, 0.3, min(1.6, self.dur * 0.3)))
 
             def bar(t, h=h, x=x, col=col, start=start):
                 k = ease_out(min(1.0, max(0.0, t - start) / 1.1))
@@ -561,7 +815,7 @@ class Scene:
             mid = (a0 + a1) / 2
             pts = [(0, 0)] + [(R * math.cos(a), R * math.sin(a)) for a in np.linspace(a0, a1, max(3, int(frac * 64)))]
             col = PALETTE[i % 10]
-            start = self._stagger(i, len(sl), 0.3, min(1.5, self.dur * 0.3))
+            start = self.cue(lab, default=self._stagger(i, len(sl), 0.3, min(1.5, self.dur * 0.3)))
             wedge = extrude(pts, 0.45, col, shine=0.4)
 
             def fn(t, wedge=wedge, mid=mid, start=start, i=i):
@@ -596,11 +850,14 @@ class Scene:
         gap = 3.2
         L = (n - 1) * gap
         road = box(L + 4.0, 0.06, 0.6, "#adb5bd", shadow=False)
+        times = []
         self.objs.append(Obj("cube", (0, 0, 0), 0, 1.0, pop=False, focus=False, meshes_fn=lambda t: [road]))
         for i, e in enumerate(evs):
             x = -L / 2 + i * gap
             model = MD.resolve(e.get("model") or "") or "flag"
             st = max(0.2, (i - 0.4) / max(1, n - 1) * self.dur * 0.7 + 0.2) if n > 1 else 0.2
+            st = self.cue(str(e.get("year", "")), str(e.get("label", "")), default=st) if i else min(st, 0.3)
+            times.append(st)
             disk = cylinder(0.45, 0.1, 24, PALETTE[i % 10], shine=0.6)
             self.objs.append(Obj("cube", (x, 0, 0), 0, 1.0, appear=st, focus=False, meshes_fn=lambda t, d=disk: [d]))
             year, lab = str(e.get("year", e.get("date", ""))), str(e.get("label", e.get("text", "")))
@@ -611,9 +868,15 @@ class Scene:
         self.base_elev, self.base_azim = 12, -14
 
         def cam(t):
-            kl = min(1.0, max(0.0, t - 0.2) / (self.dur * 0.7)) * (n - 1)
-            i = min(n - 2, int(kl)) if n > 1 else 0
-            k = (i + ease(kl - i)) / max(1, n - 1) if n > 1 else 0.0
+            # glide to each event as it's mentioned (arrive just as it pops in)
+            if n > 1:
+                i = max([j for j in range(n) if times[j] - 0.9 <= t] or [0])
+                k0 = (i - 1) / (n - 1) if i else 0.0
+                k1 = i / (n - 1)
+                kk = ease(min(1.0, max(0.0, (t - (times[i] - 0.9)) / 1.1))) if i else 1.0
+                k = k0 + (k1 - k0) * kk
+            else:
+                k = 0.0
             tg = np.array([-L / 2 + L * k, 1.0, 0], np.float32)
             return Camera.orbit(tg, self.dist, self.base_azim + 10 * k, self.base_elev, 38)
         self.camera = cam
@@ -635,7 +898,7 @@ class Scene:
             d = 2.2 - (1.6 * k if shape == "pyramid" else 0.0)
             y = i * (th + (0.02 if shape == "pyramid" else 0.12))
             col = PALETTE[(n - 1 - i) % 10]
-            st = self._stagger(i, n, 0.2, min(2.0, self.dur * 0.35))
+            st = self.cue(lab, default=self._stagger(i, n, 0.2, min(2.0, self.dur * 0.35)))
             slab = rounded_box(w, th, d, 0.08, 2, col, shine=0.4)
 
             def fn(t, slab=slab, y=y, st=st):
@@ -673,7 +936,7 @@ class Scene:
             k0 = ease_back(min(1.0, max(0.0, t - st0) / 0.5))
             out = [shell.moved(tuple(C), (0, 0, 0), max(0.001, k0))] if k0 > 0 else []
             for i, r in enumerate(radii):
-                st = self._stagger(i, n, 0.5, min(2.2, self.dur * 0.4))
+                st = self.cue(layers[i], default=self._stagger(i, n, 0.5, min(2.2, self.dur * 0.4)))
                 k = ease_out(min(1.0, max(0.0, t - st) / 0.5))
                 if k <= 0:
                     continue
@@ -688,7 +951,7 @@ class Scene:
             r_out = radii[i]
             r_in = radii[i + 1] if i + 1 < n else 0.0
             rm = (r_out + r_in) / 2
-            st = self._stagger(i, n, 0.5, min(2.2, self.dur * 0.4))
+            st = self.cue(lab, default=self._stagger(i, n, 0.5, min(2.2, self.dur * 0.4)))
 
             def lab_fn(t, rm=rm, st=st, lab=lab, i=i):
                 a = min(1.0, max(0.0, t - st - 0.4) / 0.4)
@@ -713,9 +976,11 @@ class Scene:
         n = len(steps)
         gap = 2.6 if self.aspect >= 1 else 2.1
         L = (n - 1) * gap
-        for i, s in enumerate(steps):
+        for i, s_ in enumerate(steps):
+            s = s_
             x = -L / 2 + i * gap
             st = (i / max(1, n - 1)) * min(self.dur * 0.6, 4.0) + 0.2
+            st = self.cue(str(s_.get("label", "")), default=st) if i else 0.2
             col = PALETTE[i % 10]
             ped = cylinder(0.75, 0.25, 32, mix(col, "#fff", 0.55))
             self.objs.append(Obj("cube", (x, 0, 0), 0, 1.0, appear=st, meshes_fn=lambda t, p=ped: [p]))
