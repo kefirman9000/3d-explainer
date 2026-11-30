@@ -173,7 +173,8 @@ class App(tk.Tk):
         for key in ("burn_subtitles", "make_thumbnail", "make_shorts", "camera_cuts", "wiki_images",
                     "credits_on_screen", "photo_people", "photo_allow_sa", "src_nasa", "src_openverse", "src_met",
                     "src_smithsonian", "models_online", "models_allow_ccby", "review_pictures", "photo_captions", "smart_reading", "smart_pacing",
-                    "emphasis", "check_updates_on_start", "duck_music", "depth_of_field", "variety", "motion_blur"):
+                    "emphasis", "check_updates_on_start", "duck_music", "depth_of_field", "variety", "motion_blur",
+                    "review_scenes", "talk_sync", "mood_lighting", "kinetic_3d"):
             var(key, bv)
         self.v["music_volume"] = dv(value=float(s.get("music_volume", 0.1)))
         self.v["tts_speed"] = dv(value=float(s.get("tts_speed", 1.0)))
@@ -367,8 +368,14 @@ class App(tk.Tk):
         ttk.Label(o4, text="2D look", font=big).pack(side="left", padx=(24, 8))
         ttk.Combobox(o4, textvariable=self.flat_theme, state="readonly", width=12, font=big,
                      values=THEMES_2D).pack(side="left")
-        ttk.Label(o4, text="  Mixed: diagrams and maps go on a screen in 3D (up to 1 slide in 3)",
-                  foreground=theme.MUTED).pack(side="left")
+        ttk.Checkbutton(o4, text="Approve scenes first (keep or redo each)",
+                        variable=self.v["review_scenes"]).pack(side="left", padx=(16, 0))
+        o5 = ttk.Frame(f)
+        o5.pack(fill="x", pady=(10, 0))
+        ttk.Label(o5, text="Also make it in", font=big).pack(side="left", padx=(0, 8))
+        self.langs_label = tk.StringVar(value=self._langs_text())
+        ttk.Button(o5, text="🌍 Languages…", command=self.pick_languages).pack(side="left")
+        ttk.Label(o5, textvariable=self.langs_label, foreground=theme.MUTED).pack(side="left", padx=8)
         o3 = ttk.Frame(f)
         o3.pack(fill="x", pady=(10, 0))
         ttk.Label(o3, text="Music", font=big).pack(side="left", padx=(0, 8))
@@ -625,7 +632,7 @@ class App(tk.Tk):
                   font=(theme.FAMILY, 8)).pack(side="left", padx=8, anchor="n")
         pr = ttk.Frame(ed)
         pr.pack(fill="x", pady=(6, 0))
-        ttk.Label(pr, text="Real picture search").pack(side="left")
+        ttk.Label(pr, text="Real picture search (your own words work best: a name, place or thing)").pack(side="left")
         self.e_photo = ttk.Entry(pr, width=34)
         self.e_photo.pack(side="left", padx=6)
         self.photo_info = tk.StringVar(value="")
@@ -646,6 +653,7 @@ class App(tk.Tk):
         ttk.Button(b, text="Guess from words", command=self.guess_scene).pack(side="left", padx=6)
         ttk.Button(b, text="▶ Hear it", command=self.hear_slide).pack(side="left")
         ttk.Button(b, text="🗂 Storyboard", command=self.open_storyboard).pack(side="right")
+        ttk.Button(b, text="✅ Approve scenes", command=self.approve_scenes_now).pack(side="right", padx=6)
 
     # ------------------------------------------------------------------ 3 Voice
     def _build_voice_tab(self):
@@ -884,6 +892,12 @@ class App(tk.Tk):
                         variable=self.v["variety"]).grid(row=9, column=1, columnspan=2, sticky="w", padx=6)
         ttk.Checkbutton(vid, text="Motion blur on fast movement (graphics card only; a little slower)",
                         variable=self.v["motion_blur"]).grid(row=10, column=1, columnspan=2, sticky="w", padx=6)
+        ttk.Checkbutton(vid, text="People talk with the narration (gestures follow the voice)",
+                        variable=self.v["talk_sync"]).grid(row=11, column=1, columnspan=2, sticky="w", padx=6)
+        ttk.Checkbutton(vid, text="Time of day and weather from the words (dawn, sunset, night, rain, snow, fog)",
+                        variable=self.v["mood_lighting"]).grid(row=12, column=1, columnspan=2, sticky="w", padx=6)
+        ttk.Checkbutton(vid, text="Kinetic 3D words for the most memorable line of each section",
+                        variable=self.v["kinetic_3d"]).grid(row=13, column=1, columnspan=2, sticky="w", padx=6)
         ex = ttk.LabelFrame(top, text="Extras", padding=10)
         ex.pack(side="left", fill="both", expand=True, padx=12)
         ttk.Checkbutton(ex, text="Thumbnail", variable=self.v["make_thumbnail"]).grid(row=0, column=0, sticky="w")
@@ -1164,6 +1178,35 @@ class App(tk.Tk):
             return self._render(p, voice)
         self.run_bg("Making your video", job, self._render_done)
 
+    def _langs_text(self):
+        langs = self.s.get("extra_languages") or []
+        return (", ".join(langs) + " — translated and re-voiced, each in its own folder") if langs else \
+            "only the video's own language"
+
+    def pick_languages(self):
+        from vid3d import tts
+        win = tk.Toplevel(self)
+        win.title("Also make the video in")
+        ttk.Label(win, text="Each one is translated by the AI writer, read by a voice for that language and "
+                            "rendered with the same scenes and pictures.", wraplength=420,
+                  padding=(12, 10)).pack(anchor="w")
+        grid = ttk.Frame(win, padding=(12, 0))
+        grid.pack(fill="x")
+        cur = set(self.s.get("extra_languages") or [])
+        own = self.v["language"].get()
+        vars_ = {}
+        for n, lang in enumerate(l for l in tts.LANGUAGE_VOICES if l != own):
+            vars_[lang] = tk.BooleanVar(value=lang in cur)
+            ttk.Checkbutton(grid, text=lang, variable=vars_[lang]).grid(row=n // 3, column=n % 3, sticky="w",
+                                                                         padx=6, pady=2)
+
+        def ok():
+            self.s["extra_languages"] = [l for l, v in vars_.items() if v.get()]
+            self.langs_label.set(self._langs_text())
+            self.save_settings()
+            win.destroy()
+        ttk.Button(win, text="✓ OK", style="Accent.TButton", command=ok).pack(pady=10)
+
     def quick_draft(self):
         """The whole video drawn in 2D at 720p: check the timing, voice and pictures in a fraction of the time.
         Uses the open project (or writes the script first, like Make my video)."""
@@ -1208,8 +1251,45 @@ class App(tk.Tk):
         if draft:
             s["make_shorts"] = False
         out = os.path.join(OUTPUT, slugify(p.get("title", "video")) + ("_draft" if draft else ""))
-        return render_project(p, s, out, self.log, self._prog, self._cancel,
-                              review_pictures=self._review_pictures if s.get("review_pictures", True) else None)
+        res = render_project(p, s, out, self.log, self._prog, self._cancel,
+                             review_pictures=self._review_pictures if s.get("review_pictures", True) else None,
+                             review_scenes=self._review_scenes if s.get("review_scenes") and not draft else None)
+        if draft or not res:
+            return res
+        return self._other_languages(p, s, out, res)
+
+    def _other_languages(self, p, s, out, res):
+        """The same video in each extra language: translated by the AI writer, re-voiced, re-rendered (the
+        scenes and pictures stay; nothing needs approving again)."""
+        from vid3d import tts
+        from vid3d.pipeline import render_project
+        from vid3d.script import translate_project
+        src = p.get("language") or s.get("language") or "English"
+        langs = [l for l in (s.get("extra_languages") or []) if l != src and l in tts.LANGUAGE_VOICES]
+        if not langs:
+            return res
+        res["languages"] = {}
+        llm = self._llm()
+        for lang in langs:
+            if self.cancel_flag.is_set():
+                break
+            self.log(f"── {lang} version: translating…")
+            try:
+                p2 = translate_project(llm, p, lang, self.log, self._cancel)
+            except Exception as e:
+                self.log(f"  {lang} skipped: {str(e)[:160]}")
+                continue
+            s2 = dict(s, language=lang, voice=tts.LANGUAGE_VOICES[lang][0], review_pictures=False,
+                      review_scenes=False, extra_languages=[], pronunciations={})
+            out2 = os.path.join(out, lang)
+            os.makedirs(out2, exist_ok=True)
+            with open(os.path.join(out2, "project.json"), "w", encoding="utf-8") as f:
+                json.dump(p2, f, ensure_ascii=False, indent=1)
+            r2 = render_project(p2, s2, out2, self.log, self._prog, self._cancel)
+            if r2:
+                res["languages"][lang] = r2.get("video")
+                self.log(f"  ✓ {lang}: {r2.get('video')}")
+        return res
 
     def _render_done(self, res):
         if not res:
@@ -1217,6 +1297,8 @@ class App(tk.Tk):
         self.last_result = res
         n = len(res.get("shorts") or [])
         msg = f"✓ Done!  {os.path.basename(res['video'])}" + (f"  + {n} Shorts" if n else "")
+        if res.get("languages"):
+            msg += "  + " + ", ".join(res["languages"])
         self.status.set(msg)
         self.easy_step.set(msg)
         self.progress(1.0)
@@ -1434,6 +1516,243 @@ class App(tk.Tk):
                 return None
         return box.get("result")
 
+    # ------------------------------------------------------------------ approve the scenes
+    def _review_scenes(self, slides):
+        return self._wait_for(lambda box, ev: self._scenes_window(slides, box, ev))
+
+    def approve_scenes_now(self):
+        """Scenes tab: go through every scene now (no render), keeping or redoing each one."""
+        if not self.project or not self.project.get("slides"):
+            messagebox.showinfo("3D Explainer", "Write a script first (or open a project).")
+            return
+        self.apply_slide(quiet=True)
+        self._scenes_window(self.project["slides"], {}, threading.Event(), live=True)
+
+    def _scenes_window(self, slides, box, ev, live=False):
+        """Every slide's scene with a preview: keep it, ⟳ redo it with the AI writer, 🎲 try an offline idea,
+        switch it to 2D or 3D, edit it, or go back to an earlier try. Redo as many times as you like; the video
+        is made when you press 'Use these scenes'."""
+        from PIL import ImageTk
+        from vid3d import script as SCR
+        from vid3d.flat.convert import plan_styles
+        s = self.collect()
+        title = (self.project or {}).get("title", "")
+        win = tk.Toplevel(self)
+        win.title("Approve the scenes")
+        win.geometry(self._scaled(1240, 820))
+        head = ttk.Frame(win, padding=(14, 12, 14, 6))
+        head.pack(fill="x")
+        ttk.Label(head, text=f"{len(slides)} scene(s)", style="H.TLabel").pack(side="left")
+        ttk.Label(head, text="   ⟳ Redo asks the AI writer for a different scene, as often as you like · 🎲 Idea "
+                             "works offline · ↶ goes back a try · Look picks 2D or 3D · ✎ edits it by hand",
+                  foreground=theme.MUTED).pack(side="left")
+        outer = ttk.Frame(win)
+        outer.pack(fill="both", expand=True, padx=14)
+        cv = tk.Canvas(outer, highlightthickness=0, background=theme.SHEET_BG)
+        sb = ttk.Scrollbar(outer, orient="vertical", command=cv.yview)
+        cv.configure(yscrollcommand=sb.set)
+        cv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        inner = ttk.Frame(cv, padding=6)
+        cv.create_window(0, 0, window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+        cv.bind("<MouseWheel>", lambda e: cv.yview_scroll(int(-e.delta / 120), "units"))
+        cols, TW, TH = 3, 360, 203
+        state = [{"history": [copy.deepcopy(sl.get("scene") or {})], "busy": False, "img": None, "ver": 0,
+                  "note": ""} for sl in slides]
+        widgets = {}
+        llm_box = {}
+        work = queue.Queue()
+        alive = {"on": True}
+
+        def look_of(k):
+            return plan_styles(slides, s.get("scene_style", "3d"))[k]
+
+        def draw_preview(k, ver):
+            from vid3d.frames import preview, preview_2d
+            sl = copy.deepcopy(slides[k])
+            lk = look_of(k)
+            if lk != "3d":
+                return preview_2d(sl, lk, TW, TH, theme=s.get("theme", "Clean"),
+                                  flat_theme=s.get("flat_theme", "Paper"), seed=k)
+            return preview(sl.get("scene") or {}, sl, TW, TH, theme=s.get("theme", "Clean"), seed=k)
+
+        def worker():
+            while alive["on"]:
+                try:
+                    job = work.get(timeout=0.3)
+                except queue.Empty:
+                    continue
+                try:
+                    job()
+                except Exception as e:  # never kill the worker over one slide
+                    self.q.put(("call", lambda e=e: self.log(f"Scene preview failed: {str(e)[:120]}")))
+        threading.Thread(target=worker, daemon=True).start()
+
+        def want_preview(k):
+            st = state[k]
+            st["ver"] += 1
+            ver = st["ver"]
+
+            def job():
+                img = draw_preview(k, ver)
+                self.q.put(("call", lambda: show_preview(k, ver, img)))
+            work.put(job)
+
+        def show_preview(k, ver, img):
+            if not alive["on"] or state[k]["ver"] != ver or k not in widgets:
+                return
+            state[k]["img"] = ImageTk.PhotoImage(img)
+            widgets[k]["pic"].configure(image=state[k]["img"], text="")
+
+        def set_scene(k, scene, note):
+            slides[k]["scene"] = scene
+            st = state[k]
+            st["history"].append(copy.deepcopy(scene))
+            st["busy"] = False
+            st["note"] = note
+            refresh(k)
+            want_preview(k)
+
+        def redo(k, offline=False):
+            st = state[k]
+            if st["busy"]:
+                return
+            st["busy"] = True
+            st["note"] = "🎲 Thinking of another idea…" if offline else "⟳ Asking the AI writer for a new scene…"
+            refresh(k)
+            tried = list(st["history"])
+            sl = copy.deepcopy(slides[k])
+
+            def job():
+                llm = None
+                if not offline:
+                    if "llm" not in llm_box:
+                        try:
+                            llm_box["llm"] = self._llm()
+                        except Exception:
+                            llm_box["llm"] = None
+                    llm = llm_box["llm"]
+                try:
+                    sc = SCR.redo_scene(llm, sl, title, tried) if not offline else SCR.another_idea(sl, tried)
+                    how = "AI writer" if (llm is not None and not offline) else "offline idea"
+                except Exception as e:
+                    sc, how = SCR.another_idea(sl, tried), f"offline idea ({str(e)[:40]})"
+                self.q.put(("call", lambda: set_scene(k, sc, f"Try {len(tried) + 1} · {how}")))
+            threading.Thread(target=job, daemon=True).start()
+
+        def undo(k):
+            st = state[k]
+            if len(st["history"]) < 2 or st["busy"]:
+                return
+            st["history"].pop()
+            slides[k]["scene"] = copy.deepcopy(st["history"][-1])
+            st["note"] = f"Back to try {len(st['history'])}"
+            refresh(k)
+            want_preview(k)
+
+        def set_look(k, val):
+            lk = {"2D": "2d", "3D": "3d"}.get(val, "")
+            if lk:
+                slides[k]["look"] = lk
+            else:
+                slides[k].pop("look", None)
+            want_preview(k)
+
+        def edit(k):
+            ed = tk.Toplevel(win)
+            ed.title(f"Scene {k + 1}")
+            txt = tk.Text(ed, width=70, height=22, font=(theme.MONO, 10))
+            txt.pack(fill="both", expand=True, padx=8, pady=8)
+            txt.insert("1.0", json.dumps(slides[k].get("scene") or {}, indent=2, ensure_ascii=False))
+
+            def save():
+                try:
+                    sc = json.loads(txt.get("1.0", "end"))
+                except json.JSONDecodeError as e:
+                    messagebox.showerror("Scene", f"That isn't valid JSON: {e}", parent=ed)
+                    return
+                ed.destroy()
+                set_scene(k, sc, f"Try {len(state[k]['history']) + 1} · edited by you")
+            ttk.Button(ed, text="✓ Save", style="Accent.TButton", command=save).pack(pady=(0, 8))
+
+        def refresh(k):
+            if k not in widgets:
+                return
+            st, w = state[k], widgets[k]
+            busy = st["busy"]
+            for b in (w["redo"], w["idea"], w["edit"]):
+                b.configure(state="disabled" if busy else "normal")
+            w["undo"].configure(state="normal" if len(st["history"]) > 1 and not busy else "disabled")
+            sc = slides[k].get("scene") or {}
+            objs = ", ".join(str(o.get("model") if isinstance(o, dict) else o) for o in (sc.get("objects") or []))[:60]
+            w["what"].configure(text=f"{sc.get('type', 'world')}" + (f" · {sc.get('env')}" if sc.get("env") else "")
+                                + (f" · {objs}" if objs else ""))
+            w["note"].configure(text=st["note"] or f"Try {len(st['history'])}")
+
+        for k, sl in enumerate(slides):
+            r, c = divmod(k, cols)
+            fr = ttk.Frame(inner, padding=8)
+            fr.grid(row=r, column=c, sticky="nsew", padx=6, pady=6)
+            pic = ttk.Label(fr, text="drawing…", width=44, anchor="center")
+            pic.pack(anchor="w")
+            ttk.Label(fr, text=f"Slide {k + 1} · {sl.get('caption', '')[:44]}",
+                      font=(theme.FAMILY, 10, "bold")).pack(anchor="w", pady=(6, 0))
+            ttk.Label(fr, text=(sl.get("narration") or "")[:150], foreground=theme.MUTED,
+                      wraplength=350).pack(anchor="w")
+            what = ttk.Label(fr, text="", wraplength=350)
+            what.pack(anchor="w")
+            note = ttk.Label(fr, text="", foreground=theme.OK)
+            note.pack(anchor="w")
+            row = ttk.Frame(fr)
+            row.pack(anchor="w", pady=(6, 0))
+            b_redo = ttk.Button(row, text="⟳ Redo", style="Small.TButton", command=lambda k=k: redo(k))
+            b_redo.pack(side="left")
+            b_idea = ttk.Button(row, text="🎲 Idea", style="Small.TButton", command=lambda k=k: redo(k, True))
+            b_idea.pack(side="left", padx=4)
+            b_undo = ttk.Button(row, text="↶", width=3, style="Small.TButton", command=lambda k=k: undo(k))
+            b_undo.pack(side="left")
+            b_edit = ttk.Button(row, text="✎", width=3, style="Small.TButton", command=lambda k=k: edit(k))
+            b_edit.pack(side="left", padx=4)
+            lv = tk.StringVar(value={"2d": "2D", "3d": "3D"}.get(str(sl.get("look") or ""), "Auto"))
+            cb = ttk.Combobox(row, textvariable=lv, values=["Auto", "3D", "2D"], state="readonly", width=5)
+            cb.pack(side="left", padx=(6, 0))
+            cb.bind("<<ComboboxSelected>>", lambda e, k=k, lv=lv: set_look(k, lv.get()))
+            widgets[k] = {"pic": pic, "what": what, "note": note, "redo": b_redo, "idea": b_idea, "undo": b_undo,
+                          "edit": b_edit}
+            refresh(k)
+            want_preview(k)
+
+        def finish(result):
+            alive["on"] = False
+            if result is not None and self.project and self.project.get("slides") is not slides:
+                mine = self.project.get("slides") or []
+                if len(mine) == len(slides):   # keep the approved scenes in your project too
+                    for a, b in zip(mine, slides):
+                        a["scene"] = copy.deepcopy(b.get("scene"))
+                        if b.get("look"):
+                            a["look"] = b["look"]
+                        else:
+                            a.pop("look", None)
+            if result is not None:
+                try:
+                    self.refresh_list()
+                    if self.sel is not None:
+                        self.show_slide()
+                except Exception:
+                    pass
+            box["result"] = result
+            win.destroy()
+            ev.set()
+
+        bar = ttk.Frame(win, padding=12)
+        bar.pack(fill="x")
+        ttk.Button(bar, text="✓ Done" if live else "🎬  Use these scenes", style="Accent.TButton",
+                   command=lambda: finish(slides)).pack(side="right")
+        if not live:
+            ttk.Button(bar, text="Cancel the video", command=lambda: finish(None)).pack(side="right", padx=8)
+        win.protocol("WM_DELETE_WINDOW", lambda: finish(slides if live else None))
+
     def _review_pictures(self, items, swap, choices=None, free=None):
         return self._wait_for(lambda box, ev: self._pictures_window(items, swap, box, ev, choices, free))
 
@@ -1572,7 +1891,7 @@ class App(tk.Tk):
         head = ttk.Frame(win, padding=(14, 12, 14, 6))
         head.pack(fill="x")
         ttk.Label(head, text=f"{len(items)} real picture(s) in this video", style="H.TLabel").pack(side="left")
-        ttk.Label(head, text="   All free for monetized videos. ⟳ Swap tries the next result, 🔎 More pictures lets "
+        ttk.Label(head, text="   All free for monetized videos. ⟳ Swap tries the next result, 🔎 Search my own words lets "
                              "you search and pick, ✕ Remove keeps the slide 3D only.", foreground=theme.MUTED).pack(
             side="left")
         outer = ttk.Frame(win)
@@ -1625,7 +1944,7 @@ class App(tk.Tk):
             else:
                 ttk.Button(row, text="⟳ Swap", style="Small.TButton", command=lambda: do_swap(k)).pack(side="left")
                 if choices:
-                    ttk.Button(row, text="🔎 More pictures", style="Small.TButton",
+                    ttk.Button(row, text="🔎 Search my own words", style="Small.TButton",
                                command=lambda: self._picture_chooser(win, items[k], choices,
                                                                      lambda c: pick(k, c))).pack(side="left", padx=(6, 0))
                 ttk.Button(row, text="✕ Remove", style="Small.TButton",
@@ -1863,6 +2182,8 @@ class App(tk.Tk):
         q = self.e_photo.get().strip()
         if q != (sl.get("photo_query") or (sl.get("photo") or {}).get("query", "")):
             sl.pop("photo", None)
+            if q:
+                sl["photo_query_own"] = True   # your own words: searched exactly as typed
         sl["photo_query"] = q
         if not q:
             sl.pop("photo", None)

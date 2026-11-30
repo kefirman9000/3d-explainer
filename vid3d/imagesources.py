@@ -206,11 +206,32 @@ def met(query, limit=12):
 SEARCH = {"nasa": nasa, "openverse": openverse, "smithsonian": smithsonian, "met": met}
 
 
-def search_all(query, log=None, want=3):
+# what each specialist source is good for: asked only when the slide or the video is about that
+SPACE = set("""space nasa moon lunar mars martian planet planets rocket rockets astronaut astronauts cosmonaut orbit
+orbital satellite satellites galaxy galaxies star stars solar shuttle apollo gemini artemis telescope hubble webb
+jupiter saturn venus mercury neptune uranus pluto comet asteroid meteor iss spacecraft spaceflight launch eclipse
+nebula universe cosmos aurora earth""".split())
+ART = set("""art arts painting paintings painter museum ancient medieval century centuries renaissance sculpture
+statue artist artists history historical empire emperor king queen pharaoh roman rome greek greece egypt egyptian
+dynasty samurai armor armour knight knights castle manuscript antique antiquity bronze pottery temple mythology""".split())
+FITS = {"nasa": SPACE, "met": ART}
+
+
+def fits(source, query, topic=""):
+    """Is this source worth asking? NASA only for space, The Met only for art and history (otherwise they
+    return astronauts and vases for a video about something else entirely)."""
+    want = FITS.get(source)
+    if not want:
+        return True
+    words = set(re.findall(r"[a-z]+", f"{query} {topic}".lower()))
+    return bool(words & want)
+
+
+def search_all(query, log=None, want=3, topic=None):
     """Hits from the enabled extra sources, in order (NASA, Openverse, Smithsonian, The Met), stopping once
-    there are `want` of them (want=0: ask every source)."""
+    there are `want` of them (want=0: ask every source). With a topic, only the sources that fit it."""
     hits = []
-    for k in enabled():
+    for k in [k for k in enabled() if topic is None or fits(k, query, topic)]:
         try:
             hits += SEARCH[k](query)
         except Exception as e:

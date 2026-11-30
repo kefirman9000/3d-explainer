@@ -6,6 +6,26 @@ A Windows app that makes informational videos and YouTube Shorts with **moving 3
 
 The 3D is drawn by code on your PC: on your **graphics card** when it can, with smooth shading, real shadows and glow, or on the CPU when it can't. There's no Blender and nothing to license; everything in the kit is original and safe for monetized videos.
 
+## Screenshots
+
+| | |
+|---|---|
+| ![Easy tab](docs/screenshots/easy.png) | ![Scenes tab](docs/screenshots/scenes.png) |
+| **★ Easy:** topic, format, voice, pictures, 2D/3D scenes, other languages, your own song | **2 Scenes:** every slide with its 3D preview, scene, picture search and 2D/3D look |
+| ![Approve the scenes](docs/screenshots/approve_scenes.png) | ![Look tab](docs/screenshots/look.png) |
+| **Approve the scenes:** keep, redo (as often as you like), go back, switch 2D/3D, edit | **4 Look:** headlines, music, real pictures, your 3D model library and the 3D kit |
+| ![Render tab](docs/screenshots/render.png) | ![Script tab](docs/screenshots/script.png) |
+| **5 Render:** resolution, renderer, camera cuts, depth of field, variety, motion blur, mood and more | **1 Script:** the AI writer, topic ideas and the script |
+
+What comes out:
+
+| | |
+|---|---|
+| ![Sunset, kinetic words](docs/screenshots/output_sunset_kinetic.png) | ![2D on a screen](docs/screenshots/output_2d_screen.png) |
+| Sunset light from the words, kinetic 3D words, a presenter talking with the voice | Mixed: a 2D diagram on a screen in the 3D world |
+| ![2D only](docs/screenshots/output_2d_only.png) | ![On the Moon](docs/screenshots/output_moon.png) |
+| 2D only, in Stick Explainer's style | A 3D scene with a label |
+
 ## Getting started
 
 1. Download the newest **3DExplainer-Windows-vX.zip** from [Releases](https://github.com/kefirman9000/3d-explainer/releases) (or the [`releases`](releases) folder) and unzip it anywhere.
@@ -72,6 +92,11 @@ It looks and works like Stick Explainer, in light or dark mode (🌙 in the top 
   - **2D only:** the whole video in Stick Explainer's style, with stick figures that talk and blink, icons, charts, diagrams and maps, using the same drawing code. Pick the **2D look** (Paper, Whiteboard, Chalkboard and more).
   - Set any slide to **2D** or **3D** yourself with *Look* in the Scenes tab. 👁 Preview shows it as it will look.
   - **⚡ Quick 2D draft:** the whole video in 2D at 720p in a fraction of the time, to check timing, voice and pictures before the full 3D render (saved as `…_draft`).
+- **Approve the scenes first** (★ Easy, or ✅ Approve scenes in the Scenes tab): every scene with a preview. ⟳ **Redo** asks the AI writer for a different scene, as many times as you like, 🎲 **Idea** gives an offline one, ↶ goes back to an earlier try, ✎ edits it by hand, and *Look* switches it between 2D and 3D. The video is made when you press *Use these scenes*.
+- **People talk with the narration:** the person in a scene gestures, turns and moves while the narrator is speaking, and rests during pauses.
+- **Time of day and weather from the words:** outdoor scenes become dawn, sunset or night, and get rain, snow or fog when the line talks about it ("at midnight", "the storm", "a mysterious…"). The writer can also set `"time"` and `"weather"` in a scene.
+- **Kinetic 3D words:** the most memorable line of each section (a number, "first", "biggest"…) gets its key words dropping in as solid 3D letters as they're spoken.
+- **Other languages (🌍 Languages… on the ★ Easy tab):** the same video in Spanish, French, Hindi, German and more. Each is translated by the AI writer (narration, captions and every on-screen label), read by a voice for that language, and rendered with the same scenes and pictures into its own folder.
 - **Animation that feels filmed:**
   - Things arrive in their own way: heavy things drop in and bounce, buildings and trees grow out of the ground, signs and screens flip round, people and animals hop in, flying things swoop in.
   - Cars, walkers and planes speed up and slow down instead of moving at one speed. Things that cross the scene use a lane in front of everything else.
@@ -87,6 +112,7 @@ It looks and works like Stick Explainer, in light or dark mode (🌙 in the top 
 - **Icons for everything else:** anything the kit and your library don't have ("gavel", "vote", "justice", "password", "wifi"…) is shown as a 3D sign with a matching icon from the 2,000+ [Lucide](https://lucide.dev) icons (ISC license, free for monetized videos), the same set Stick Explainer uses.
 - **Real pictures, like Stick Explainer**, from Wikimedia Commons, NASA, Openverse, the Smithsonian and the Met:
   - **Only free for monetized videos:** public domain, CC0 or CC BY (and CC BY-SA if you allow it), with logos and pictures of children skipped.
+  - **On topic:** every picture has to be about the video's subject. NASA is only searched for space topics and the Met only for art and history, and one shared everyday word ("platform", "crew") is never enough. If the automatic search misses, type your own words: *Real picture search* in the Scenes tab, or **🔎 Search my own words** when you approve the pictures. Your own words are searched exactly as typed.
   - **Credits are written for you:** they go in the YouTube description, in `picture_licenses.txt`, and (optionally) in the picture's corner.
   - **Where they come from:**
     - the AI writer picks photo moments

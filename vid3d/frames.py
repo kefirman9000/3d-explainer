@@ -69,6 +69,17 @@ def _draw3d(scene, t, W, H, ss, trans_in, trans_out):
     return img, meshes, cam, look, labels, tr
 
 
+def grade(img, gain, sat=1.0):
+    """Colour grade: per-channel gain and saturation (sunset warmth, night blue, grey rain)."""
+    from PIL import Image
+    a = np.asarray(img, np.float32)
+    if abs(sat - 1.0) > 1e-3:
+        lum = (a @ np.array([0.299, 0.587, 0.114], np.float32))[..., None]
+        a = lum + (a - lum) * sat
+    a = a * np.asarray(gain, np.float32)
+    return Image.fromarray(np.clip(a + 0.5, 0, 255).astype(np.uint8), "RGB")
+
+
 def _warp_onto(img, src, corners, cam):
     """Paint a picture onto a flat quad in the scene (the CPU renderer's way of texturing)."""
     from PIL import Image, ImageDraw
@@ -139,6 +150,8 @@ def render_frame(scene, t, W, H, slide=None, theme="Clean", ss=2, words=None, wa
         from PIL import Image
         img = Image.fromarray(np.clip((acc + np.asarray(img, np.float32)) / (len(subs) + 1) + 0.5, 0, 255)
                               .astype(np.uint8), "RGB")
+    if getattr(scene, "grade", None):  # time of day / weather colour
+        img = grade(img, *scene.grade)
     if getattr(scene, "dof", None):  # close-up: background softly out of focus (labels and text stay sharp)
         from . import dof
         try:

@@ -163,8 +163,9 @@ def fetch_photo(query, folder, log=print, skip=(), topic=""):
     except Exception as e:
         log(f"  Wikimedia Commons search failed for '{query}': {e.__class__.__name__}")
         hits = []
-    if not hits:  # nothing free on Commons: NASA, Openverse, Smithsonian, The Met (whichever are on)
-        hits = relevant([h for h in imagesources.search_all(query, log) if h["page"] not in skip], query, topic)[:4]
+    if not hits:  # nothing free on Commons: the extra sources that fit the subject (NASA only for space, ...)
+        hits = relevant([h for h in imagesources.search_all(query, log, topic=topic) if h["page"] not in skip],
+                        query, topic, strict=True)[:4]
     if not hits:
         log(f"  no picture clearly about '{query}' — that slide stays drawn")
     deadline = time.time() + 75
@@ -449,7 +450,7 @@ def search_query(slide, topic):
     narration, else the headline's concrete words), plus the video's topic. '' when there's nothing concrete —
     then the slide stays drawn instead of getting a random picture."""
     cap, nar = slide.get("caption") or "", slide.get("narration") or ""
-    top = _terms(topic)[:2]
+    top = [w for w in _terms(topic) if w.lower() not in GENERIC_TOPIC][:2]   # "Nick Fuentes", not "controversy"
     tl = {x.lower() for x in top} | {_stem(x) for x in top}
     words = [w for w in _terms(cap) if w.lower() not in tl and _stem(w) not in tl]
     subject = " ".join(words[:3])  # the headline's concrete words first ("Red Spot", "Aqueducts")
@@ -461,7 +462,7 @@ def search_query(slide, topic):
     if not subject:
         return ""
     extra = [w for w in top if w.lower() not in subject.lower()]
-    return " ".join([subject] + extra[:1])
+    return " ".join([subject] + extra[:2])
 
 
 def _stem(w):
@@ -486,11 +487,40 @@ def relevance(hit, query, topic=""):
     return hit_subj / len(subj) + 0.3 * sum(1 for w in tw if w in have)
 
 
-def relevant(hits, query, topic=""):
-    """Hits that are clearly about the search, best first (ties keep the search engine's order)."""
-    scored = [(relevance(h, query, topic), -k, h) for k, h in enumerate(hits)]
-    need = 0.5 if len(re.findall(r"[A-Za-z]{3,}", query or "")) > 1 else 0.99
-    return [h for s, _, h in sorted(scored, key=lambda x: (x[0], x[1]), reverse=True) if s >= need]
+# words in a video's topic that say nothing about what a picture should show ("the controversy of X")
+GENERIC_TOPIC = set("""controversy controversies scandal story stories history explained explainer truth facts fact
+rise fall life career legacy debate drama case trial explained documentary everything guide introduction intro
+overview biography profile timeline secret secrets mystery real untold inside world""".split())
+
+
+def topic_anchor(topic):
+    """The words a picture must be about for this video (the names and things in the topic), as stems."""
+    return {_stem(w) for w in _terms(topic) if w.lower() not in GENERIC_TOPIC}
+
+
+def relevant(hits, query, topic="", strict=False):
+    """Hits that are clearly about the search, best first (ties keep the search engine's order).
+    A picture must also be about the video's topic (mention one of its names or things), unless it matches
+    every word of a search of two or more words: one shared everyday word ('platform', 'crew') never decides.
+    strict (the extra sources, which aren't checked by Wikipedia editors): every search word must match."""
+    anchor = topic_anchor(topic)
+    qwords = [w for w in re.findall(r"[A-Za-z]{3,}", query or "") if w.lower() not in STOP]
+    subj = [w for w in {_stem(w) for w in qwords} if w not in anchor]
+    out = []
+    for k, h in enumerate(hits):
+        sc = relevance(h, query, topic)
+        if sc <= 0:
+            continue
+        about = " ".join(str(h.get(x) or "") for x in ("about", "title", "caption"))
+        have = {_stem(w) for w in re.findall(r"[A-Za-z]{3,}", about)}
+        on_topic = bool(anchor & have) if anchor else True
+        full = bool(subj) and all(w in have for w in subj)
+        if not on_topic and not (full and len(subj) >= 2):
+            continue
+        need = 0.99 if strict or len(qwords) <= 1 else 0.5
+        if sc >= need or (strict and full):
+            out.append((sc, -k, h))
+    return [h for _, _, h in sorted(out, key=lambda x: (x[0], x[1]), reverse=True)]
 
 
 def assign(slides, images, max_share=3):

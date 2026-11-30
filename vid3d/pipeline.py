@@ -30,6 +30,11 @@ DEFAULTS = {
     "make_thumbnail": True, "make_shorts": True, "shorts_count": 3,
     "depth_of_field": True,   # close-ups: the subject sharp, the background softly blurred
     "motion_blur": True,      # fast movement blurs like a real camera (graphics card only; slower to render)
+    "talk_sync": True,        # 3D people gesture and move while the narrator speaks
+    "mood_lighting": True,    # dawn / sunset / night and rain / snow / fog, from the words (outdoor scenes)
+    "kinetic_3d": True,       # the most memorable line of each section: its key words land in solid 3D
+    "review_scenes": False,   # approve every scene before the video is made (redo as often as you like)
+    "extra_languages": [],    # also make the video in these languages (translated, re-voiced)
     "scene_style": "3d",      # 3d | mixed (2D on a screen where it explains better) | 2d (stick figures)
     "flat_theme": "Paper",    # the 2D look (Stick Explainer's themes); screens in Mixed use Whiteboard
     "variety": True,          # no two scenes in a row look alike: new camera moves, or a real picture instead
@@ -189,6 +194,36 @@ def _open_pipe(out, W, H, fps, encoder):
            "-s", f"{W}x{H}", "-r", str(fps), "-i", "-"] + venc_args(encoder, fps) + ["-an", out]
     return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                             creationflags=CREATE_NO_WINDOW)
+
+
+_PEOPLE = {"man", "woman", "walker", "runner", "waver", "scientist", "teacher", "child", "astronaut", "doctor",
+           "worker", "uniformed", "person", "people", "presenter", "speaker", "professor", "nurse", "police"}
+
+
+def scene_extras(sl, spec, s, voice, span, mood, kinetic):
+    """Talking with the voice, time of day / weather and kinetic words, added to a slide's scene."""
+    kind = str(spec.get("type") or "world")
+    if kind not in ("world", "compare"):
+        return spec
+    for k, v in (mood or {}).items():
+        spec["_" + k] = v
+    if s.get("talk_sync", True) and any(
+            str((o.get("model") if isinstance(o, dict) else o) or "").lower() in _PEOPLE
+            for o in spec.get("objects") or []):
+        try:
+            from .flat.animate import loudness_track
+            loud = loudness_track(voice)
+            spec["_loud"] = [0] * int(round(float(s.get("lead_in", 0.0)) * 12)) + [int(x) for x in loud]
+        except Exception:
+            pass
+    if kinetic:
+        from .moods import key_words
+        toks = word_times(sl.get("narration") or "", *span)
+        picks = key_words(sl.get("narration") or "")
+        if picks:
+            spec["_kinetic"] = [[round(toks[j][0], 2) if j < len(toks) else 0.5, w] for j, w in picks]
+            spec["_cuts"] = False   # stay wide so the words are seen
+    return spec
 
 
 def flat_spec(sl, spec, s, voice, image):
@@ -424,7 +459,7 @@ def settings_with_defaults(settings):
 
 
 def render_project(project, settings, out_dir, log=print, progress=None, cancel=None, preview_only=False,
-                   review_pictures=None):
+                   review_pictures=None, review_scenes=None):
     """review_pictures(items, swap, choices, free) -> items or None: lets you keep, swap, pick or remove each real
     picture before anything is drawn (None cancels the render)."""
     s = settings_with_defaults(settings)
@@ -444,6 +479,9 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
     slides = [sl for sl in project.get("slides", []) if (sl.get("narration") or "").strip()]
     if not slides:
         raise RuntimeError("The project has no slides with narration.")
+    if review_scenes is not None:   # you approve (or redo) every scene before anything slow happens
+        if review_scenes(slides) is None:
+            raise Cancelled()
     short = project.get("format") == "short"
     W, H = RES.get(s["resolution"], RES["1080p"])
     if short:
@@ -545,6 +583,11 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
     looks = plan_styles(slides, s.get("scene_style", "3d"))
     for sl, lk in zip(slides, looks):
         sl["_look2d"] = lk
+    from . import moods
+    mplan = moods.plan(slides) if s.get("mood_lighting", True) else [{} for _ in slides]
+    kin = moods.kinetic_slides(slides) if s.get("kinetic_3d", True) else set()
+    if any(mplan):
+        log("Mood: " + ", ".join(f"slide {i + 1} {' + '.join(v.values())}" for i, v in enumerate(mplan) if v))
     if any(lk != "3d" for lk in looks):
         n2 = sum(1 for lk in looks if lk != "3d")
         log(f"2D scenes: {n2} of {len(slides)} slide(s)" + (" (on a screen in the 3D world)" if "screen" in looks
@@ -616,6 +659,7 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
             n_photo += 1
             if image and s.get("photo_captions", True):
                 pic_caption = ph.get("_caption", "")
+        spec = scene_extras(sl, spec, s, voices[i], spans[i], mplan[i], i in kin)
         spec, flat = flat_spec(sl, spec, s, voices[i], image)
         key = _h(spec, sub, durs[i], W, H, fps, ss, theme, words, s.get("watermark"), image, credit, i == 0,
                  i == len(slides) - 1, enc, renderer, tr_in, tr_out, flat, "v2")
@@ -834,7 +878,9 @@ def add_pictures(project, slides, s, out_dir, credits, log=print, check=None):
             continue
         if check:
             check()
-        path, credit, page = commons.fetch_photo(q, folder, lambda m: None, topic=topic)
+        # your own search words are taken as they are; the writer's are also checked against the video's topic
+        path, credit, page = commons.fetch_photo(q, folder, lambda m: None,
+                                                 topic="" if sl.get("photo_query_own") else topic)
         if path:
             put(sl, q, path, credit, page, commons.LAST_CAPTION.get(q, ""))
             n += 1

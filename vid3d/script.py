@@ -657,3 +657,166 @@ def youtube_description(project, chapters=None, music_credit=""):
     if tags:
         lines.append("\n" + " ".join("#" + re.sub(r"\W+", "", t) for t in tags))
     return "\n".join(l for l in lines if l is not None).strip() + "\n"
+
+
+# ---------------------------------------------------------------- redo one scene (scene approval)
+def _brief(scene):
+    sc = scene or {}
+    objs = [str(o.get("model") if isinstance(o, dict) else o) for o in (sc.get("objects") or [])][:4]
+    return f"{sc.get('type', 'world')} in {sc.get('env', '?')} with {', '.join(objs) or 'no objects'}"
+
+
+def redo_scene(llm, slide, title, tried=(), log=print, cancel=None):
+    """A NEW 3D scene for this slide's line, different from the ones already tried. Falls back to an offline
+    idea (another_idea) if the AI writer isn't available, so a redo always gives something new."""
+    avoid = "\n".join("- " + _brief(t) for t in list(tried)[-5:])
+    user = f"""Video: {title}
+Narration: {slide.get('narration', '')}
+Design ONE new 3D scene for this line. It must look clearly different from these earlier tries (another scene
+type, place, objects or camera):
+{avoid or '- (none yet)'}
+
+{catalogue()}
+
+Return JSON: {{"caption": "max 7 words", "scene": {{...}}}}"""
+    try:
+        if llm is None:
+            raise OllamaError("no AI writer")
+        data = llm.chat_json("You design 3D scenes for explainer videos. Reply with JSON only.", user, log=log,
+                             cancel=cancel, num_ctx=ctx_for(user, 120))
+        s = clean_slide(dict(data if isinstance(data, dict) else {}, narration=slide.get("narration") or "x"))
+        if s and s.get("scene") and _brief(s["scene"]) not in {_brief(t) for t in tried}:
+            return s["scene"]
+    except OllamaError as e:
+        if "Cancelled" in str(e):
+            raise
+    return another_idea(slide, tried)
+
+
+def another_idea(slide, tried=()):
+    """An offline scene idea from the line's words, varied (place, camera, layout) so each try differs."""
+    import random
+    from . import envs
+    seen = {_brief(t) for t in tried}
+    rng = random.Random()
+    places = [e for e in envs.ENVS if e not in ("space",)]
+    sc = None
+    text = slide.get("narration") or ""
+    num = re.search(r"\d[\d,.]*\s*(%|percent|million|billion|thousand)?", text)
+    words = [w for w in re.findall(r"[A-Za-z][a-z]{4,}", text) if w.lower() not in SC._STOP]
+    for _ in range(12):
+        roll = rng.random()
+        if num and roll < 0.25:
+            sc = {"type": "big_number", "number": num.group(0).replace("percent", "%").strip(),
+                  "label": " ".join(words[:3])}
+        elif roll < 0.4 and words:
+            sc = {"type": "title", "text": " ".join(rng.sample(words, min(3, len(words))))}
+        else:
+            sc = dict(SC.guess_scene(text, rng.randrange(1000)))
+            if sc.get("type", "world") == "world":
+                sc["env"] = rng.choice(places)
+                objs = [dict(o) if isinstance(o, dict) else {"model": o} for o in (sc.get("objects") or [])]
+                rng.shuffle(objs)
+                slots = rng.sample(["center", "left", "right", "back_left", "back_right", "front_left"], len(objs)) \
+                    if len(objs) <= 6 else []
+                for o, w in zip(objs, slots):
+                    o["where"] = w
+                    if rng.random() < 0.3:
+                        o["action"] = rng.choice(["spin", "bob", "turn", "pulse"])
+                sc["objects"] = objs
+        sc["camera"] = rng.choice(SC.CAMERAS)
+        if _brief(sc) not in seen:
+            break
+    return sc
+
+
+# ---------------------------------------------------------------- other languages
+LABEL_KEYS = ("objects", "steps", "bars", "slices", "events", "items")
+
+
+def scene_texts(scene):
+    """[(getter path, text)] for every bit of text shown in a scene (labels, steps, chart names, big text)."""
+    out = []
+    sc = scene or {}
+    for key in LABEL_KEYS:
+        for j, o in enumerate(sc.get(key) or []):
+            if isinstance(o, dict) and o.get("label"):
+                out.append(((key, j, "label"), str(o["label"])))
+            if isinstance(o, dict) and key == "objects" and o.get("text"):
+                out.append(((key, j, "text"), str(o["text"])))
+    for key in ("layers", "levels"):
+        for j, o in enumerate(sc.get(key) or []):
+            if isinstance(o, str) and o.strip():
+                out.append(((key, j, None), o))
+    for key in ("label", "text", "subtitle", "title"):
+        if isinstance(sc.get(key), str) and sc[key].strip() and not re.fullmatch(r"[\d.,%$€£ ]+", sc[key]):
+            out.append(((key, None, None), sc[key]))
+    return out
+
+
+def _set_text(scene, path, value):
+    key, j, field = path
+    if j is None:
+        scene[key] = value
+    elif field is None:
+        scene[key][j] = value
+    else:
+        scene[key][j][field] = value
+
+
+def translate_project(llm, project, language, log=print, cancel=None, batch=6):
+    """A copy of the project with narration, captions, sections and every on-screen label in `language`.
+    Scenes, pictures and timing choices stay the same."""
+    import copy
+    p = copy.deepcopy(project)
+    p["language"] = language
+    slides = p.get("slides") or []
+    for b in range(0, len(slides), batch):
+        if cancel and cancel():
+            raise OllamaError("Cancelled")
+        chunk = slides[b:b + batch]
+        items = []
+        for sl in chunk:
+            items.append({"narration": sl.get("narration", ""), "caption": sl.get("caption", ""),
+                          "section": sl.get("section", ""),
+                          "labels": [t for _, t in scene_texts(sl.get("scene"))]})
+        user = (f"Translate this explainer video's text into {language}. Natural spoken {language} for the "
+                "narration (numbers written as they are spoken), short captions, labels kept as short as the "
+                "originals. Keep names of people and places as they are usually written in "
+                f"{language}.\n\n" + json.dumps({"slides": items}, ensure_ascii=False) +
+                f'\n\nReturn JSON in the same shape: {{"slides": [...]}} with exactly {len(chunk)} slides and the '
+                "same number of labels in each.")
+        try:
+            data = llm.chat_json(f"You are a professional translator into {language}. Reply with JSON only.", user,
+                                 log=log, cancel=cancel, num_ctx=ctx_for(user, 120 * len(chunk)))
+            got = (data or {}).get("slides") if isinstance(data, dict) else None
+        except OllamaError as e:
+            if "Cancelled" in str(e):
+                raise
+            got = None
+        if not got or len(got) != len(chunk):
+            raise OllamaError(f"The translation into {language} didn't come back complete; try again.")
+        for sl, tr in zip(chunk, got):
+            if not isinstance(tr, dict) or not str(tr.get("narration") or "").strip():
+                raise OllamaError(f"A line of the {language} translation is missing; try again.")
+            sl["narration"] = str(tr["narration"]).strip()
+            for k in ("caption", "section"):
+                if tr.get(k) is not None:
+                    sl[k] = str(tr[k]).strip()
+            labels = tr.get("labels") or []
+            for (path, _), new in zip(scene_texts(sl.get("scene")), labels):
+                if isinstance(new, str) and new.strip():
+                    _set_text(sl["scene"], path, new.strip())
+            for k in ("_cues", "photo_query"):
+                sl.pop(k, None)
+        log(f"  {language}: {min(len(slides), b + batch)}/{len(slides)} slides translated")
+    if p.get("title"):
+        try:
+            t = llm.chat_json(f"Translate into {language}. Reply with JSON only.",
+                              json.dumps({"title": p["title"]}, ensure_ascii=False) + ' -> {"title": "..."}',
+                              log=log, cancel=cancel)
+            if isinstance(t, dict) and str(t.get("title") or "").strip():
+                p["title"] = str(t["title"]).strip()
+        except OllamaError:
+            pass
+    return p

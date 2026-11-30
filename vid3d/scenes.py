@@ -81,6 +81,21 @@ def entrance_for(model, pos=(0, 0, 0)):
 
 GLIDE = 1.1  # seconds a camera glide between two shots takes
 
+# time of day and weather: sky, light and a colour grade (gain r g b, saturation)
+TIMES = {
+    "dawn": dict(bg_top="#9bb7e8", bg_bottom="#ffd6e0", light=(-0.85, 0.45, 0.35), ambient=0.46,
+                 grade=(1.03, 0.95, 0.97), sat=0.95),
+    "sunset": dict(bg_top="#e8735a", bg_bottom="#ffd39b", light=(0.85, 0.32, 0.45), ambient=0.44,
+                   grade=(1.1, 0.9, 0.74), sat=1.05),
+    "night": dict(bg_top="#060a1c", bg_bottom="#1b2748", light=(0.35, 0.85, 0.4), ambient=0.5, stars=True,
+                  grade=(0.6, 0.68, 0.95), sat=0.75),
+}
+WEATHER = {
+    "rain": dict(effect="rain", fog=0.65, grade=(0.86, 0.9, 0.96), sat=0.7, sky=0.78),
+    "snow": dict(effect="snow", fog=0.5, grade=(0.98, 1.0, 1.06), sat=0.85, sky=1.0),
+    "fog": dict(fog=0.95, grade=(0.96, 0.97, 1.0), sat=0.65, sky=0.95),
+}
+
 
 def _blend_cameras(a, b, k):
     """In between two orbit-style cameras: target, distance and angles blend (the camera swings round, it
@@ -224,6 +239,8 @@ class Scene:
         self.effects = []           # (name, anchor fn(t) -> (x, y, z), start, seed, scale)
         self.dof = None             # (focus distance, strength) on close-ups, set by camera()
         self.screen = None          # a 2D slide shown on a screen in the 3D world: {"corners", "fn"(t)}
+        self.speaker = None         # the person who gestures while the narrator speaks
+        self.loud = []
         getattr(self, "_build_" + self.kind)()
         if not self.look:
             self._set_env(self.env_name)
@@ -231,6 +248,8 @@ class Scene:
         ph = self.spec.get("_photo")
         if isinstance(ph, dict) and ph.get("path") and self.kind in ("world", "compare", "title"):
             self._add_photo(ph)
+        if self.spec.get("_kinetic") and self.kind in ("world", "compare"):
+            self._add_kinetic(self.spec["_kinetic"])
         if self.kind in ("world", "compare", "title", "big_number") and getattr(self, "_raw_env", None):
             for o in self.objs:
                 if not getattr(o, "radius", None) or o.radius == 0.5:
@@ -241,6 +260,10 @@ class Scene:
         if not self.fixed_target:
             self._frame_focus()
         self._setup_effects()
+        self.grade = None
+        self._apply_mood()
+        self.loud = list(self.spec.get("_loud") or [])
+        self.speaker = self._pick_speaker() if self.loud else None
         self.shots = self._plan_shots() if self.spec.get("_cuts", True) else []
 
     # ------------------------------------------------------------ narration cues
@@ -607,6 +630,14 @@ class Scene:
             if abs(dv[0]) + abs(dv[2]) > 1e-3:
                 ang = math.degrees(math.atan2(float(dv[0]), float(dv[2])))
                 rot[1] = ang - 90.0 if o.model in SIDEWAYS else ang
+        if o is self.speaker and not full and not still:
+            if self.speaking(t):
+                if a in ("none", "talk", "look_at"):
+                    o.pose = "talk"
+                rot[1] += 7.0 * math.sin(t * 2.3 + o.phase)          # turns a little as they talk
+                pos = pos + np.array([0, 0.018 * abs(math.sin(t * 8.5)), 0], np.float32)
+            elif a == "talk":
+                o.pose = None
         sc = np.array(sc if np.ndim(sc) else (sc, sc, sc), np.float32)
         if o.pop and not full and a not in ("fall", "launch") and lt < ENTRANCE_TIME.get(o.entrance, 0.45):
             pos, rot, sc = self._entrance(o, lt, pos, rot, sc)
@@ -617,7 +648,7 @@ class Scene:
                 sc = sc * np.array([1.0, 1.0 + 0.012 * math.sin(t * 1.8 + ph), 1.0], np.float32)
                 rot[1] += 3.0 * math.sin(t * 0.45 + ph)
                 rot[2] += 0.8 * math.sin(t * 0.9 + ph)
-            elif o.meshes_fn is None:
+            elif o.meshes_fn is None or getattr(o, "kinetic", False):
                 rot[1] += 4.0 * math.sin(t * 0.35 + ph)
         base = o.base_meshes(max(0.0, t))
         out = []
@@ -629,6 +660,93 @@ class Scene:
             out.append(mm)
         o._last_pos = pos
         return out
+
+    # ------------------------------------------------------------ talking with the voice
+    def _pick_speaker(self):
+        """The person who 'says' the line: someone set to talk, else the first person standing in the scene."""
+        people = [o for o in self.objs if o.model in MD.PEOPLE_STYLE and o.focus and
+                  o.action not in ("walk", "run", "drive", "fly", "fall", "launch")]
+        return next((o for o in people if o.action == "talk"), people[0] if people else None)
+
+    def speaking(self, t):
+        """The narration is loud around t (12 steps a second, with a little hold so gestures don't flicker)."""
+        i = int(t * 12)
+        return any(self.loud[j] for j in range(max(0, i - 2), min(len(self.loud), i + 2)))
+
+    # ------------------------------------------------------------ time of day and weather
+    def _apply_mood(self):
+        tm = str(self.spec.get("time") or self.spec.get("_time") or "").lower()
+        wx = str(self.spec.get("weather") or self.spec.get("_weather") or "").lower()
+        if (tm not in TIMES and wx not in WEATHER) or not self.look:
+            return
+        lk = copy.copy(self.look)
+        gain, sat = np.ones(3, np.float32), 1.0
+        if tm in TIMES:
+            m = TIMES[tm]
+            lk.bg_top, lk.bg_bottom = m["bg_top"], m["bg_bottom"]
+            lk.floor_edge = m["bg_bottom"]
+            L = np.asarray(m["light"], np.float32)
+            lk.light = L / np.linalg.norm(L)
+            lk.ambient = m["ambient"]
+            lk.stars = m.get("stars", lk.stars)
+            gain *= np.array(m["grade"], np.float32)
+            sat *= m["sat"]
+        if wx in WEATHER:
+            m = WEATHER[wx]
+            lk.fog = max(lk.fog, m["fog"])
+            k = m.get("sky", 1.0)
+            if k < 1.0:
+                lk.bg_top = mix(lk.bg_top, "#5c6670", 1 - k)
+                lk.bg_bottom = mix(lk.bg_bottom, "#8a939c", 1 - k)
+                from .engine import hexc
+                lk.bg_top, lk.bg_bottom = hexc(lk.bg_top), hexc(lk.bg_bottom)
+            lk.shadow = lk.shadow * 0.6
+            gain *= np.array(m["grade"], np.float32)
+            sat *= m["sat"]
+            if m.get("effect"):
+                tg = (float(self.target[0]), 0.0, float(self.target[2]))
+                self.effects.append((m["effect"], lambda t, tg=tg: tg, 0.0, 41, 2.4))
+        self.look = lk
+        self.grade = (tuple(float(x) for x in gain), float(sat))
+
+    # ------------------------------------------------------------ kinetic 3D words
+    def _add_kinetic(self, words):
+        """The key words of the line land one by one in solid 3D, above the scene, as they're spoken."""
+        from . import text3d
+        cols = ["#ef476f", "#118ab2", "#06a77d", "#7b5cd6"]
+        items = []
+        for k, (at, w) in enumerate(words[:4]):
+            w = str(w).upper()
+            color = "#f4a300" if re.search(r"\d", w) else cols[k % len(cols)]
+            try:
+                m = text3d.text_mesh(w[:18], 1.0, 0.3, color, shine=0.6)
+            except Exception:
+                m = None
+            if m is None or not len(m.v):
+                continue
+            lo, hi = m.v.min(axis=0), m.v.max(axis=0)
+            items.append((float(at), m.moved((-(lo[0] + hi[0]) / 2, 0, 0)), float(hi[0] - lo[0])))
+        if not items:
+            return
+        gap = 0.55
+        total = sum(w for _, _, w in items) + gap * (len(items) - 1)
+        sc = min(1.0, 6.4 / max(total, 0.1))
+        tall = max([getattr(o, "height", 1.2) for o in self.objs if o.focus and o.pos[1] < 0.6] or [1.2])
+        y = min(3.0, tall + 0.35)
+        az = math.radians(self.base_azim)
+        right = np.array([math.cos(az), 0, -math.sin(az)], np.float32)
+        toward = np.array([math.sin(az), 0, math.cos(az)], np.float32)
+        x = -total * sc / 2
+        for at, m, w in items:
+            cx = x + w * sc / 2
+            pos = self.target * np.array([1, 0, 1], np.float32) + right * cx + toward * 1.8 + \
+                np.array([0, y, 0], np.float32)
+            o = Obj("text", pos, self.base_azim, sc, "none", max(0.2, at - 0.1), focus=True, shadow=True,
+                    meshes_fn=lambda t, m=m: [m])
+            o.entrance = "drop"
+            o.kinetic = True
+            self.objs.append(o)
+            x += w * sc + gap * sc
 
     def _entrance(self, o, lt, pos, rot, sc):
         style = o.entrance
