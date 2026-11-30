@@ -148,6 +148,7 @@ class Scene:
         self.extra_labels = []      # (fn(t) -> (pos, text, alpha))
         self.big_text = None        # (text, sub) for big_number / title overlays
         self.target, self.dist, self.base_elev, self.base_azim = np.array([0, 1, 0], np.float32), 7.0, 14.0, -12.0
+        self.base_azim += float(_num(self.spec.get("_azim", 0.0), 0.0))   # variety: another viewing angle
         self.fixed_target = False
         self.cam_mode = (self.spec.get("camera") or "").lower()
         self.dyn = []               # callables (t) -> [Mesh] for type-specific moving parts
@@ -155,6 +156,7 @@ class Scene:
         self.cues = [(float(c[0]), str(c[1])) for c in raw if c[1]]
         self.sentence_ends = [float(c[0]) for c in raw if len(c) > 2 and c[2]]
         self.effects = []           # (name, anchor fn(t) -> (x, y, z), start, seed, scale)
+        self.dof = None             # (focus distance, strength) on close-ups, set by camera()
         getattr(self, "_build_" + self.kind)()
         if not self.look:
             self._set_env(self.env_name)
@@ -537,12 +539,17 @@ class Scene:
         return meshes, self.camera(t), self.look, labels
 
     def camera(self, t):
+        self.dof = None
         if self.shots:
             idx = max(i for i, (c, _) in enumerate(self.shots) if c <= t)
             c0, shot = self.shots[idx]
             c1 = self.shots[idx + 1][0] if idx + 1 < len(self.shots) else self.dur
             if shot is not None:
-                return self._shot_camera(shot, t, c0, c1)
+                cam = self._shot_camera(shot, t, c0, c1)
+                if shot["kind"] == "close" and self.spec.get("_dof", True):
+                    # (focus distance, strength): the lens settles on the subject just after the cut
+                    self.dof = (float(np.linalg.norm(cam.eye - cam.target)), min(1.0, 0.55 + (t - c0) / 0.5))
+                return cam
             return self._main_camera(t, c1)
         return self._main_camera(t, self.dur)
 
@@ -658,7 +665,9 @@ class Scene:
                     rad = 0.95 * math.sqrt(kk) * size
                     off = np.array([rad * math.cos(ang), 0, rad * math.sin(ang) * 0.7], np.float32)
                 pos = base + off
-                if name in SIDEWAYS:
+                if name.startswith("icon:"):  # signs face the main camera, angled a little toward the middle
+                    turn = self.base_azim + (12.0 if pos[0] < -0.5 else (-12.0 if pos[0] > 0.5 else 0.0))
+                elif name in SIDEWAYS:
                     turn = -25.0 if pos[0] < -0.5 else (205.0 if pos[0] > 0.5 else -30.0)
                 else:
                     turn = 25.0 if pos[0] < -0.5 else (-25.0 if pos[0] > 0.5 else 0.0)

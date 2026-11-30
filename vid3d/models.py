@@ -1791,10 +1791,11 @@ def resolve(name):
     return None
 
 
-def resolve_any(name):
-    """A built-in model name, or 'lib:<path>' for a model from your 3D library (models3d folder)."""
+def resolve_any(name, icons=True):
+    """A built-in model name, 'lib:<path>' for a model from your 3D library (models3d folder), or (when nothing
+    else fits) 'icon:<name>' for a Lucide icon shown as a 3D sign."""
     n = str(name or "")
-    if n.startswith("lib:"):
+    if n.startswith("lib:") or n.startswith("icon:"):
         return n
     key = resolve(n)
     if key and (key == n.strip().lower().replace(" ", "_").replace("-", "_") or n.strip().lower() in ALIASES):
@@ -1806,10 +1807,20 @@ def resolve_any(name):
             return "lib:" + os.path.relpath(p, lib3d.FOLDER).replace("\\", "/")
     except Exception:
         pass
-    return key
+    if key or not icons:
+        return key
+    try:
+        from . import icons as IC
+        hit = IC.find(n)
+        return "icon:" + hit if hit else None
+    except Exception:
+        return None
 
 
 def build(name, t=0.0, color=None):
+    if str(name).startswith("icon:"):
+        from . import icons as IC
+        return IC.icon_meshes(name[5:], color) or MODELS["cube"][0](t, color)
     if str(name).startswith("lib:"):
         from . import lib3d
         try:

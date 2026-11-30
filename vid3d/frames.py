@@ -59,6 +59,13 @@ def render_frame(scene, t, W, H, slide=None, theme="Clean", ss=2, words=None, wa
     if getattr(scene, "photo", None):
         from .engine import BACKEND
         img = draw_photo(img, scene, t, cam, warp=BACKEND["last"] != "gpu")
+    if getattr(scene, "dof", None):  # close-up: background softly out of focus (labels and text stay sharp)
+        from . import dof
+        try:
+            dep = dof.depth_map(meshes, cam, max(16, W // 4), max(16, H // 4), look)
+            img = dof.apply(img, dep, *scene.dof)
+        except Exception:
+            pass  # never lose a frame over the blur
     vertical = H > W
     avoid = []
     if slide and show_caption and not scene.big_text:
