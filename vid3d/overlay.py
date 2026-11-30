@@ -253,3 +253,29 @@ def draw_credit(img, text):
     d.text((W - 24 * s, H - 70 * s), txt, font=f, fill=(255, 255, 255), anchor="rb",
            stroke_width=max(1, int(2 * s)), stroke_fill=(0, 0, 0))
     return img
+
+
+def draw_pic_caption(img, text, t):
+    """What a full-screen picture shows, in a soft bar near the bottom."""
+    if not text:
+        return img
+    W, H = img.size
+    s = min(W, H) / 1080
+    k = ease_out(min(1.0, max(0.0, t - 0.6) / 0.5))
+    if k <= 0:
+        return img
+    f = get_font(int(30 * s), FONT, False)
+    d0 = ImageDraw.Draw(img)
+    lines = wrap(d0, " ".join(str(text).split()[:18]), f, W * 0.7)[:2]
+    lh = int(f.size * 1.25)
+    tw = max(d0.textlength(ln, font=f) for ln in lines)
+    bw, bh = tw + 40 * s, lh * len(lines) + 22 * s
+    x0, y0 = (W - bw) / 2, H - bh - 110 * s
+    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    ImageDraw.Draw(layer).rounded_rectangle((x0, y0, x0 + bw, y0 + bh), int(14 * s), fill=(15, 18, 30, int(170 * k)))
+    d = ImageDraw.Draw(layer)
+    for i, ln in enumerate(lines):
+        d.text((W / 2, y0 + 11 * s + i * lh + lh / 2), ln, font=f, fill=(255, 255, 255, int(255 * k)), anchor="mm")
+    img = img.convert("RGBA")
+    img.alpha_composite(layer)
+    return img.convert("RGB")

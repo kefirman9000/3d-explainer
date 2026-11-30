@@ -265,12 +265,12 @@ class Scene:
         self.photo = {"path": ph["path"], "w": w, "h": h, "pos": pos, "rot": rot, "appear": appear,
                       "credit": ph.get("credit", ""), "caption": ph.get("caption", "")}
 
-        def fn(t):
-            k = ease_back(min(1.0, max(0.0, t - appear) / 0.5))
-            if k <= 0:
-                return []
-            return [m.moved((0, 0, 0), (0, 0, 0), k).moved(tuple(pos), rot) for m in [frame] + legs]
-        self.objs.append(Obj("cube", (0, 0, 0), 0, 1.0, appear=0.0, pop=False, focus=True, meshes_fn=fn))
+        local = [m.moved((0, 1.15 + h / 2, 0)) for m in [frame] + legs]
+        easel = Obj("easel", (float(pos[0]), 0.0, float(pos[2])), rot[1], 1.0, appear=appear, focus=True,
+                    meshes_fn=lambda t: local)
+        easel.radius = w / 2 + 0.2
+        easel.height = h + 1.3
+        self.objs.append(easel)
         if ph.get("caption"):
             cap = " ".join(str(ph["caption"]).split()[:6])
             self.extra_labels.append(lambda t: ((float(pos[0]), float(pos[1] + h / 2 + 0.25), float(pos[2])), cap,
@@ -809,7 +809,9 @@ class Scene:
             base = [self.base_azim + shot["side"] * a for a in (43, 30, 55)] + \
                    [self.base_azim - shot["side"] * a for a in (43, 30, 55)]
         others = [o for o in self.objs if o is not subj and o.pos[1] < 0.6 and o.action not in
-                  ("fly", "drive", "orbit") and (o.meshes_fn is None or o.model == "text")]
+                  ("fly", "drive", "orbit") and (o.meshes_fn is None or o.model in ("text", "easel"))]
+        if shot["kind"] != "close":
+            return self._best_wide_angle(base, tgt, dist, others)
         best, best_hits = base[0], 1e9
         for az in base:
             a = math.radians(az)
@@ -831,6 +833,34 @@ class Scene:
             if hits < best_hits:
                 best, best_hits = az, hits
             if hits == 0:
+                break
+        return best
+
+    def _best_wide_angle(self, angles, tgt, dist, objs):
+        """For wide shots: the angle where the fewest things hide behind other things."""
+        best, best_score = angles[0], 1e9
+        for az in angles:
+            a = math.radians(az)
+            eye = tgt + dist * np.array([math.sin(a), math.cos(a)])
+            score = 0.0
+            for o in objs:
+                p = np.array([o.pos[0], o.pos[2]])
+                v = p - eye
+                dv = float(np.linalg.norm(v)) + 1e-9
+                for q in objs:
+                    if q is o:
+                        continue
+                    w = np.array([q.pos[0], q.pos[2]]) - eye
+                    dw = float(np.linalg.norm(w)) + 1e-9
+                    if dw >= dv - 0.2:
+                        continue  # q is not in front of o
+                    ang = math.degrees(math.acos(float(np.clip(np.dot(v, w) / (dv * dw), -1, 1))))
+                    if ang < math.degrees(math.atan2(q.radius + o.radius * 0.5, dw)) and \
+                            getattr(q, "height", 1.0) > getattr(o, "height", 1.0) * 0.6:
+                        score += 1.0
+            if score < best_score:
+                best, best_score = az, score
+            if score == 0:
                 break
         return best
 

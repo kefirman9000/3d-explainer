@@ -169,7 +169,7 @@ class App(tk.Tk):
             self.v[key] = sv(value=str(s.get(key, "")))
         for key in ("burn_subtitles", "make_thumbnail", "make_shorts", "camera_cuts", "wiki_images",
                     "credits_on_screen", "photo_people", "photo_allow_sa", "src_nasa", "src_openverse", "src_met",
-                    "src_smithsonian", "models_online", "models_allow_ccby", "smart_reading", "smart_pacing",
+                    "src_smithsonian", "models_online", "models_allow_ccby", "review_pictures", "photo_captions", "smart_reading", "smart_pacing",
                     "emphasis", "check_updates_on_start", "duck_music"):
             var(key, bv)
         self.v["music_volume"] = dv(value=float(s.get("music_volume", 0.1)))
@@ -544,6 +544,8 @@ class App(tk.Tk):
         self.e_photo.pack(side="left", padx=6)
         self.photo_info = tk.StringVar(value="")
         ttk.Label(pr, textvariable=self.photo_info, foreground=theme.OK).pack(side="left")
+        ttk.Button(pr, text="🔎 Find a picture", style="Small.TButton", command=self.find_picture).pack(
+            side="left", padx=6)
         self.real_img = tk.BooleanVar(value=False)
         ttk.Checkbutton(pr, text="ComfyUI picture for this slide", variable=self.real_img).pack(side="right")
         b = ttk.Frame(ed)
@@ -671,17 +673,31 @@ class App(tk.Tk):
                                             state="readonly", width=8))
         row(pc, 1, "Shown", ttk.Combobox(pc, textvariable=self.pic_style, values=list(PIC_STYLES.values()),
                                          state="readonly", width=34))
-        for r, (key, text) in enumerate((("wiki_images", "Pictures from the topic's Wikipedia article"),
-                                         ("credits_on_screen", "Credit in the corner of each picture"),
-                                         ("photo_people", "Allow pictures of people"),
-                                         ("photo_allow_sa", "Also allow CC BY-SA pictures")), start=2):
+        for r, (key, text) in enumerate((
+                ("review_pictures", "Let me check the pictures before the video is made (keep, swap, pick or "
+                                    "remove each one)"),
+                ("wiki_images", "Pictures from the topic's Wikipedia article"),
+                ("photo_captions", "Caption saying what each picture shows (from its source)"),
+                ("credits_on_screen", "Short credit in the corner of each picture"),
+                ("photo_people", "Allow pictures of people (never children, never in the thumbnail)"),
+                ("photo_allow_sa", "Also allow CC BY-SA (share-alike) pictures")), start=2):
             ttk.Checkbutton(pc, text=text, variable=self.v[key]).grid(row=r, column=1, sticky="w", padx=6)
+        ttk.Label(pc, text="Searched: Wikimedia Commons, then").grid(row=8, column=0, sticky="w")
         src = ttk.Frame(pc)
-        src.grid(row=6, column=1, sticky="w", padx=6)
-        for key, text in (("src_nasa", "NASA"), ("src_openverse", "Openverse"), ("src_met", "The Met"),
-                          ("src_smithsonian", "Smithsonian")):
+        src.grid(row=8, column=1, sticky="w", padx=6)
+        for key, text in (("src_nasa", "NASA"), ("src_openverse", "Openverse"), ("src_smithsonian", "Smithsonian"),
+                          ("src_met", "The Met")):
             ttk.Checkbutton(src, text=text, variable=self.v[key]).pack(side="left", padx=(0, 10))
-        row(pc, 7, "Smithsonian key (free)", ttk.Entry(pc, textvariable=self.v["si_api_key"], width=26))
+        kr = ttk.Frame(pc)
+        kr.grid(row=9, column=1, sticky="w", padx=6)
+        ttk.Entry(kr, textvariable=self.v["si_api_key"], width=26, show="•").pack(side="left")
+        ttk.Button(kr, text="Free Smithsonian key", style="Small.TButton",
+                   command=lambda: webbrowser.open("https://api.data.gov/signup/")).pack(side="left", padx=6)
+        ttk.Label(pc, text="Smithsonian key").grid(row=9, column=0, sticky="w")
+        ttk.Label(pc, text="Every picture is free for monetized videos (public domain, CC0, CC BY); NASA logos, "
+                           "trademarks and children are skipped; each render saves picture_licenses.txt.",
+                  foreground=theme.MUTED, wraplength=self._px(520), justify="left").grid(row=10, column=0,
+                                                                                       columnspan=2, sticky="w")
 
         md = ttk.LabelFrame(b, text="3D models (free CC0)")
         md.pack(fill="x")
@@ -1058,7 +1074,8 @@ class App(tk.Tk):
         elif fmt == "Long video + Shorts":
             s["make_shorts"] = True
         out = os.path.join(OUTPUT, slugify(p.get("title", "video")))
-        return render_project(p, s, out, self.log, self._prog, self._cancel)
+        return render_project(p, s, out, self.log, self._prog, self._cancel,
+                              review_pictures=self._review_pictures if s.get("review_pictures", True) else None)
 
     def _render_done(self, res):
         if not res:
@@ -1272,6 +1289,308 @@ class App(tk.Tk):
         cv.bind("<Configure>", redraw)
         cv.bind("<Button-1>", click)
         cv.bind("<MouseWheel>", lambda e: cv.yview_scroll(int(-e.delta / 120), "units"))
+
+    # ------------------------------------------------------------------ pictures: review, swap, pick
+    def _wait_for(self, show):
+        """From a worker thread: open a window on the main thread and wait for its answer."""
+        ev, box = threading.Event(), {}
+        self.q.put(("call", lambda: show(box, ev)))
+        while not ev.wait(0.25):
+            if self.cancel_flag.is_set():
+                return None
+        return box.get("result")
+
+    def _review_pictures(self, items, swap, choices=None, free=None):
+        return self._wait_for(lambda box, ev: self._pictures_window(items, swap, box, ev, choices, free))
+
+    def _choices_here(self, q, item=None, cancel=None, progress=None):
+        from vid3d.pipeline import picture_choices, slugify
+        out = os.path.join(OUTPUT, slugify((self.project or {}).get("title", "video")))
+        return picture_choices(q, self.collect(), out, item, cancel, progress)
+
+    def find_picture(self):
+        """Scenes tab: search every source and pick a picture for this slide."""
+        i = self.sel
+        if i is None or not self.project:
+            return
+        self.apply_slide(quiet=True)
+        sl = self.project["slides"][i]
+        item = {"slide": i, "headline": sl.get("caption", ""), "narration": sl.get("narration", ""),
+                "query": self.e_photo.get().strip() or sl.get("caption", ""),
+                "topic": self.project.get("topic") or self.project.get("title", ""), "tried": []}
+
+        def picked(c):
+            sl["photo"] = {"query": c.get("query", ""), "_path": c["path"], "_credit": c.get("credit", ""),
+                           "_page": c.get("page", ""), "_caption": c.get("caption", "")}
+            sl["photo_query"] = c.get("query", "")
+            self.show_slide()
+            self.refresh_list()
+            self.slide_list.selection_set(i)
+        self._picture_chooser(self, item, self._choices_here, picked)
+
+    def _picture_chooser(self, parent, item, choices, on_pick):
+        from PIL import Image, ImageTk
+        win = tk.Toplevel(parent)
+        win.title(f"Pictures — slide {item['slide'] + 1}")
+        win.geometry(self._scaled(1120, 760))
+        top = ttk.Frame(win, padding=(14, 12, 14, 6))
+        top.pack(fill="x")
+        ttk.Label(top, text=f"Slide {item['slide'] + 1}: {item.get('headline', '')}", style="H.TLabel").pack(anchor="w")
+        ttk.Label(top, text=(item.get("narration") or "")[:260], foreground=theme.MUTED, wraplength=self._px(1080),
+                  justify="left").pack(anchor="w", pady=(2, 6))
+        sr = ttk.Frame(top)
+        sr.pack(fill="x")
+        ttk.Label(sr, text="Search for").pack(side="left")
+        q = tk.StringVar(value=item.get("query", ""))
+        ent = ttk.Entry(sr, textvariable=q, width=50)
+        ent.pack(side="left", padx=6)
+        status = tk.StringVar(value="")
+        ttk.Label(top, text="Wikimedia Commons, NASA, Openverse, the Smithsonian and the Met. Every picture here is "
+                            "free for monetized videos. Best matches first.", foreground=theme.MUTED).pack(
+            anchor="w", pady=(4, 0))
+        outer = ttk.Frame(win)
+        outer.pack(fill="both", expand=True, padx=14, pady=6)
+        cv = tk.Canvas(outer, highlightthickness=0, background=theme.SHEET_BG)
+        sb = ttk.Scrollbar(outer, orient="vertical", command=cv.yview)
+        cv.configure(yscrollcommand=sb.set)
+        cv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        grid = ttk.Frame(cv, padding=6)
+        cv.create_window(0, 0, window=grid, anchor="nw")
+        grid.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+        keep, busy, stop = [], {"on": False}, {"open": True}
+
+        def show(found):
+            for w in grid.winfo_children():
+                w.destroy()
+            keep.clear()
+            if not found:
+                ttk.Label(grid, text="No free pictures found for those words. Try simpler or different words "
+                                     "(a place, an object, a name).").grid(row=0, column=0, sticky="w")
+                return
+            for k, c in enumerate(found):
+                r, col = divmod(k, 4)
+                fr = ttk.Frame(grid, padding=6)
+                fr.grid(row=r, column=col, sticky="nsew", padx=4, pady=4)
+                try:
+                    im = Image.open(c["path"]).convert("RGB")
+                    im.thumbnail((250, 160))
+                    ph = ImageTk.PhotoImage(im)
+                    keep.append(ph)
+                    ttk.Label(fr, image=ph).pack(anchor="w")
+                except Exception:
+                    ttk.Label(fr, text="(can't show)").pack(anchor="w")
+                if c.get("caption"):
+                    ttk.Label(fr, text=c["caption"][:70], wraplength=250).pack(anchor="w")
+                ttk.Label(fr, text=c.get("short", ""), foreground=theme.MUTED, wraplength=250).pack(anchor="w")
+                ttk.Label(fr, text=f"Source: {c.get('source', '')}", foreground=theme.MUTED).pack(anchor="w")
+                row = ttk.Frame(fr)
+                row.pack(anchor="w", pady=(4, 0))
+                ttk.Button(row, text="✓ Use this", style="Small.TButton",
+                           command=lambda c=c: (on_pick(c), win.destroy())).pack(side="left")
+                if c.get("page"):
+                    ttk.Button(row, text="License ↗", style="Small.TButton",
+                               command=lambda u=c["page"]: webbrowser.open(u)).pack(side="left", padx=4)
+
+        def search(*a):
+            if busy["on"] or not q.get().strip():
+                return
+            busy["on"] = True
+            status.set("Searching every source… (up to a minute)")
+            words = q.get().strip()
+
+            def say(m):
+                self.q.put(("call", lambda: win.winfo_exists() and busy["on"] and status.set(m)))
+
+            def work():
+                err = ""
+                try:
+                    found = choices(words, item, cancel=lambda: not stop["open"], progress=say)
+                except Exception as e:
+                    found, err = [], str(e)
+
+                def done():
+                    busy["on"] = False
+                    if not win.winfo_exists():
+                        return
+                    status.set(f"{len(found)} picture(s)" if not err else f"Search failed: {err[:80]}")
+                    show(found)
+                self.q.put(("call", done))
+            threading.Thread(target=work, daemon=True).start()
+        ttk.Button(sr, text="🔎 Search", command=search).pack(side="left")
+        ttk.Label(sr, textvariable=status, foreground=theme.MUTED).pack(side="left", padx=8)
+        ent.bind("<Return>", search)
+
+        def close():
+            stop["open"] = False
+            win.destroy()
+        win.protocol("WM_DELETE_WINDOW", close)
+        ttk.Button(win, text="Close", command=close).pack(side="right", padx=14, pady=(0, 12))
+        search()
+
+    def _pictures_window(self, items, swap, box, ev, choices=None, free=None):
+        """Every real picture with where it's from and its license: keep, swap, pick another or remove.
+        The render goes on when you press 'Use these pictures'."""
+        from PIL import Image, ImageTk
+        win = tk.Toplevel(self)
+        win.title("Check the pictures")
+        win.geometry(self._scaled(1180, 780))
+        head = ttk.Frame(win, padding=(14, 12, 14, 6))
+        head.pack(fill="x")
+        ttk.Label(head, text=f"{len(items)} real picture(s) in this video", style="H.TLabel").pack(side="left")
+        ttk.Label(head, text="   All free for monetized videos. ⟳ Swap tries the next result, 🔎 More pictures lets "
+                             "you search and pick, ✕ Remove keeps the slide 3D only.", foreground=theme.MUTED).pack(
+            side="left")
+        outer = ttk.Frame(win)
+        outer.pack(fill="both", expand=True, padx=14)
+        cv = tk.Canvas(outer, highlightthickness=0, background=theme.SHEET_BG)
+        sb = ttk.Scrollbar(outer, orient="vertical", command=cv.yview)
+        cv.configure(yscrollcommand=sb.set)
+        cv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        inner = ttk.Frame(cv, padding=6)
+        cv.create_window(0, 0, window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+        cv.bind("<MouseWheel>", lambda e: cv.yview_scroll(int(-e.delta / 120), "units"))
+        items = [dict(it) for it in items]
+        thumbs, frames, cols = {}, {}, 3
+
+        def thumb(path, faded=False):
+            try:
+                im = Image.open(path).convert("RGB")
+                im.thumbnail((340, 200))
+                if faded:
+                    im = Image.blend(im, Image.new("RGB", im.size, "#888888"), 0.65)
+                return ImageTk.PhotoImage(im)
+            except Exception:
+                return None
+
+        def card(k):
+            it = items[k]
+            r, c = divmod(k, cols)
+            fr = ttk.Frame(inner, padding=8)
+            fr.grid(row=r, column=c, sticky="nsew", padx=6, pady=6)
+            img = thumb(it["path"], it["action"] == "remove")
+            thumbs[k] = img
+            if img:
+                ttk.Label(fr, image=img).pack(anchor="w")
+            ttk.Label(fr, text=f"Slide {it['slide'] + 1} · {it.get('headline', '')[:48]}",
+                      font=(theme.FAMILY, 10, "bold")).pack(anchor="w", pady=(6, 0))
+            if it.get("caption"):
+                ttk.Label(fr, text=f"Caption: {it['caption']}", wraplength=330).pack(anchor="w")
+            ttk.Label(fr, text=it.get("short", ""), foreground=theme.MUTED, wraplength=330).pack(anchor="w")
+            ttk.Label(fr, text=f"Source: {it.get('source', '')}", foreground=theme.MUTED).pack(anchor="w")
+            row = ttk.Frame(fr)
+            row.pack(anchor="w", pady=(6, 0))
+            if it["action"] == "remove":
+                ttk.Label(row, text="Removed", foreground=theme.OFF).pack(side="left")
+                ttk.Button(row, text="Undo", style="Small.TButton",
+                           command=lambda: set_action(k, "keep")).pack(side="left", padx=6)
+            elif it.get("_busy"):
+                ttk.Label(row, text="Looking for another free picture… (up to 40 s)").pack(side="left")
+            else:
+                ttk.Button(row, text="⟳ Swap", style="Small.TButton", command=lambda: do_swap(k)).pack(side="left")
+                if choices:
+                    ttk.Button(row, text="🔎 More pictures", style="Small.TButton",
+                               command=lambda: self._picture_chooser(win, items[k], choices,
+                                                                     lambda c: pick(k, c))).pack(side="left", padx=(6, 0))
+                ttk.Button(row, text="✕ Remove", style="Small.TButton",
+                           command=lambda: set_action(k, "remove")).pack(side="left", padx=6)
+            if it.get("page"):
+                ttk.Button(row, text="License page ↗", style="Small.TButton",
+                           command=lambda: webbrowser.open(it["page"])).pack(side="left")
+            if it.get("_note"):
+                ttk.Label(fr, text=it["_note"], foreground=theme.OFF, wraplength=330).pack(anchor="w")
+            return fr
+
+        def refresh(k):
+            if k in frames:
+                frames[k].destroy()
+            frames[k] = card(k)
+
+        def set_action(k, act):
+            items[k]["action"] = act
+            items[k].pop("_note", None)
+            refresh(k)
+
+        def pick(k, c):
+            items[k] = dict(c, slide=items[k]["slide"], headline=items[k].get("headline", ""), action="keep")
+            refresh(k)
+
+        def do_swap(k):
+            items[k]["_busy"] = True
+            items[k].pop("_note", None)
+            refresh(k)
+
+            def work():
+                try:
+                    new = swap(items[k])
+                except Exception:
+                    new = None
+
+                def show():
+                    if not win.winfo_exists():
+                        return
+                    items[k].pop("_busy", None)
+                    if new:
+                        items[k] = dict(new)
+                    else:
+                        items[k]["_note"] = "No other free picture found for this slide — keep it or remove it."
+                    refresh(k)
+                self.q.put(("call", show))
+            threading.Thread(target=work, daemon=True).start()
+
+        for k in range(len(items)):
+            refresh(k)
+        bar = ttk.Frame(win, padding=14)
+        bar.pack(fill="x")
+
+        def finish(result):
+            box["result"] = result
+            win.destroy()
+            ev.set()
+
+        def go():
+            if any(it.get("_busy") for it in items):
+                messagebox.showinfo("Pictures", "Still looking for a picture — one moment.", parent=win)
+                return
+            finish([{k: v for k, v in it.items() if not k.startswith("_")} for it in items])
+
+        free = [f for f in (free or []) if f["slide"] not in {it["slide"] for it in items}]
+
+        def add_picture():
+            left = [f for f in free if f["slide"] not in {it["slide"] for it in items}]
+            if not left:
+                messagebox.showinfo("Pictures", "Every slide that has room already has a picture.", parent=win)
+                return
+            dlg = tk.Toplevel(win)
+            dlg.title("Add a picture to a slide")
+            ttk.Label(dlg, text="Which slide?", padding=(12, 10, 12, 4)).pack(anchor="w")
+            names = [f"Slide {f['slide'] + 1}: {f['headline'][:60]}" for f in left]
+            v = tk.StringVar(value=names[0])
+            ttk.Combobox(dlg, textvariable=v, values=names, state="readonly", width=70).pack(padx=12)
+
+            def go2():
+                f = left[names.index(v.get())]
+                dlg.destroy()
+
+                def picked(c):
+                    items.append(dict(f, **{key: c.get(key) for key in ("path", "credit", "page", "short", "source",
+                                                                        "caption", "query")}, action="keep"))
+                    refresh(len(items) - 1)
+                self._picture_chooser(win, f, choices, picked)
+            ttk.Button(dlg, text="🔎 Find pictures", style="Accent.TButton", command=go2).pack(pady=10)
+
+        def remove_all():
+            for k in range(len(items)):
+                items[k]["action"] = "remove"
+                refresh(k)
+        win.protocol("WM_DELETE_WINDOW", lambda: finish(None))
+        ttk.Button(bar, text="🎬  Use these pictures", style="Accent.TButton", command=go).pack(side="right")
+        ttk.Button(bar, text="Remove all", command=remove_all).pack(side="right", padx=8)
+        if choices and free:
+            ttk.Button(bar, text="＋ Add a picture to a slide", command=add_picture).pack(side="left", padx=(12, 0))
+        ttk.Button(bar, text="Cancel the render", command=lambda: finish(None)).pack(side="left")
 
     # ------------------------------------------------------------------ 3D models
     def open_models(self):

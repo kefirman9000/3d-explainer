@@ -31,6 +31,8 @@ DEFAULTS = {
     "pictures": "some",       # off | some (the writer's picks + the Wikipedia article's) | lots (plain slides too)
     "picture_style": "mixed",  # mixed | framed (on an easel in the 3D scene) | full (whole screen, slow zoom)
     "wiki_images": True, "photo_allow_sa": False, "photo_people": True, "credits_on_screen": True,
+    "review_pictures": True,   # show every real picture before rendering: keep / swap / pick another / remove
+    "photo_captions": True,    # a short caption saying what each picture shows
     "src_nasa": True, "src_openverse": True, "src_smithsonian": True, "src_met": True, "si_api_key": "",
     "models_online": False,    # search poly.pizza for objects the kit and your models3d folder don't have
     "polypizza_key": "", "models_allow_ccby": False,
@@ -250,6 +252,8 @@ def _kenburns(p, job, n, W, H, fps, words):
         img = overlay.draw_caption(img, slide.get("caption", ""), t, job["theme"], "", H > W)
         if words:
             img = overlay.draw_words(img, words, t)
+        if job.get("pic_caption"):
+            img = overlay.draw_pic_caption(img, job["pic_caption"], t)
         if job.get("credit"):
             img = overlay.draw_credit(img, job["credit"])
         if job.get("watermark"):
@@ -370,7 +374,10 @@ def settings_with_defaults(settings):
     return s
 
 
-def render_project(project, settings, out_dir, log=print, progress=None, cancel=None, preview_only=False):
+def render_project(project, settings, out_dir, log=print, progress=None, cancel=None, preview_only=False,
+                   review_pictures=None):
+    """review_pictures(items, swap, choices, free) -> items or None: lets you keep, swap, pick or remove each real
+    picture before anything is drawn (None cancels the render)."""
     s = settings_with_defaults(settings)
     t0 = time.time()
 
@@ -487,6 +494,22 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
             raise
         except Exception as e:
             log(f"  pictures skipped: {str(e)[:160]}")
+        if review_pictures and s.get("review_pictures", True):
+            from .commons import slide_busy, search_query
+            topic_ = project.get("topic") or project.get("title", "")
+            items = review_items(slides, topic_)
+            free = [{"slide": i, "headline": sl.get("caption", ""), "narration": sl.get("narration", ""),
+                     "query": search_query(sl, topic_) or sl.get("caption", ""), "topic": topic_, "tried": [],
+                     "new": True} for i, sl in enumerate(slides) if not slide_busy(sl)]
+            if items or free:
+                log(f"Waiting for you to check {len(items)} picture(s)…")
+                got = review_pictures(items, lambda it: swap_picture(it, s, out_dir),
+                                      lambda q, it=None, cancel=None, progress=None:
+                                      picture_choices(q, s, out_dir, it, cancel, progress), free)
+                if got is None:
+                    raise Cancelled()
+                apply_review(slides, got, s)
+            credits[:] = picture_credits(slides)
         if credits:
             with open(os.path.join(out_dir, "picture_licenses.txt"), "w", encoding="utf-8") as f:
                 f.write(picture_license_text(credits, s))
@@ -520,15 +543,18 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
         tr_in, tr_out = transition_pair(slides, i, s.get("transitions", "whip"))
         image, credit = images.get(i), ""
         ph = sl.get("photo") or {}
+        pic_caption = ""
         if ph.get("_path") and os.path.isfile(ph["_path"]) and not image and s.get("pictures", "some") != "off":
             spec, image, credit = photo_layout(spec, ph, s, n_photo)
             n_photo += 1
+            if image and s.get("photo_captions", True):
+                pic_caption = ph.get("_caption", "")
         key = _h(spec, sub, durs[i], W, H, fps, ss, theme, words, s.get("watermark"), image, credit, i == 0,
                  i == len(slides) - 1, enc, renderer, tr_in, tr_out, "v2")
         jobs.append({"spec": spec, "slide": sub, "dur": durs[i], "W": W, "H": H, "fps": fps, "ss": ss, "theme": theme,
                      "out": os.path.join(cache, f"seg_{key}.mp4"), "encoder": enc, "seed": i, "words": words,
                      "watermark": s.get("watermark", ""), "image": image, "credit": credit,
-                     "renderer": renderer, "trans_in": tr_in, "trans_out": tr_out,
+                     "renderer": renderer, "trans_in": tr_in, "trans_out": tr_out, "pic_caption": pic_caption,
                      "fade_in": s["fade"] if i == 0 else 0, "fade_out": s["fade"] if i == len(slides) - 1 else 0})
     todo = [j for j in jobs if not (os.path.isfile(j["out"]) and os.path.getsize(j["out"]) > 1000)]
     workers = int(s.get("workers") or 0) or max(1, min(5 if renderer == "gpu" else (8 if enc == "nvenc" else 12),
@@ -693,7 +719,8 @@ def check_renderer(mode, log=print):
 def photo_layout(spec, ph, s, k=0):
     """(scene spec, full-screen image or None, on-screen credit) for a slide with a real picture."""
     style = s.get("picture_style", "mixed")
-    credit = ph.get("_credit", "") if s.get("credits_on_screen", True) else ""
+    from .commons import short_credit
+    credit = short_credit(ph.get("_credit", "")) if s.get("credits_on_screen", True) else ""
     kind = (spec or {}).get("type", "world")
     framed_ok = kind in ("world", "compare", "title") and len((spec or {}).get("objects") or []) <= 3
     # mixed: mostly full screen; now and then (every 4th picture) on an easel inside the 3D scene
@@ -705,7 +732,7 @@ def photo_layout(spec, ph, s, k=0):
     except Exception:
         return spec, None, ""
     spec = dict(spec or {}, _photo={"path": ph["_path"], "aspect": aspect, "credit": credit,
-                                   "caption": ph.get("_caption", "")})
+                                   "caption": ph.get("_caption", "") if s.get("photo_captions", True) else ""})
     return spec, None, ""
 
 
@@ -774,6 +801,81 @@ def add_pictures(project, slides, s, out_dir, credits, log=print, check=None):
                 n += 1
     log(f"  {n} new picture(s); {len(credits)} in the video")
     return n
+
+
+def picture_credits(slides):
+    out = []
+    for sl in slides:
+        ph = sl.get("photo") or {}
+        if ph.get("_path"):
+            line = f"{ph.get('query', '')}: {ph.get('_credit', '')} {ph.get('_page', '')}".strip()
+            if line not in out:
+                out.append(line)
+    return out
+
+
+def review_items(slides, topic=""):
+    """The real pictures, for the review window."""
+    from .commons import short_credit
+    from .imagesources import source_of
+    items = []
+    for i, sl in enumerate(slides):
+        ph = sl.get("photo") or {}
+        if not ph.get("_path"):
+            continue
+        items.append({"slide": i, "headline": sl.get("caption", ""), "narration": sl.get("narration", ""),
+                      "path": ph["_path"], "credit": ph.get("_credit", ""), "short": short_credit(ph.get("_credit", "")),
+                      "source": source_of(ph.get("_credit", "")) or "Wikimedia Commons", "page": ph.get("_page", ""),
+                      "caption": ph.get("_caption", ""), "query": ph.get("query", "") or sl.get("photo_query", ""),
+                      "tried": [ph.get("_page", "")], "action": "keep", "topic": topic})
+    return items
+
+
+def picture_choices(query, s, out_dir, item=None, cancel=None, progress=None, limit_s=60, n=8):
+    """Up to 8 free pictures for a search from every source that's switched on, best match first."""
+    from . import commons, imagesources
+    commons.ALLOW_SA = imagesources.ALLOW_SA = bool(s.get("photo_allow_sa", False))
+    commons.ALLOW_PEOPLE = imagesources.ALLOW_PEOPLE = bool(s.get("photo_people", True))
+    imagesources.ENABLED.update({k: bool(s.get("src_" + k, True)) for k in imagesources.ENABLED})
+    imagesources.SI_KEY = s.get("si_api_key", "")
+    topic = (item or {}).get("topic", "")
+    found = commons.choices(query, os.path.join(out_dir, "photos", "choices"), topic, n=n, log=lambda m: None,
+                            skip=(item or {}).get("tried") or (), cancel=cancel, progress=progress, limit_s=limit_s)
+    out = []
+    for c in found:
+        it = dict(item or {}, path=c["path"], credit=c["credit"], page=c["page"], short=c["short"],
+                  source=c["source"], caption=c["caption"] if s.get("photo_captions", True) else "", query=query,
+                  action="keep", relevance=c["relevance"])
+        it["tried"] = list((item or {}).get("tried") or []) + [c["page"]]
+        out.append(it)
+    return out
+
+
+def swap_picture(item, s, out_dir):
+    """The next free picture for the same search, skipping the ones already tried."""
+    q = item.get("query") or ""
+    if not q or re.match(r"(?i)^file:", q):
+        q = item.get("headline") or ""
+    if not q:
+        return None
+    got = picture_choices(q, s, out_dir, item, limit_s=40, n=1)
+    return got[0] if got else None
+
+
+def apply_review(slides, items, s):
+    """Put the reviewed pictures back: kept/swapped/picked ones go on their slide, removed ones are taken off."""
+    for it in items:
+        if not (0 <= it.get("slide", -1) < len(slides)):
+            continue
+        sl = slides[it["slide"]]
+        if it.get("action") == "remove":
+            sl.pop("photo", None)
+            sl["photo_query"] = ""
+            continue
+        if it.get("path"):
+            sl["photo"] = {"query": it.get("query", ""), "_path": it["path"], "_credit": it.get("credit", ""),
+                           "_page": it.get("page", ""),
+                           "_caption": it.get("caption", "") if s.get("photo_captions", True) else ""}
 
 
 def picture_license_text(credits, s):
