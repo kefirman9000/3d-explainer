@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+settings.json
+version.json
+projects/
+output/
+voices/
+tools/
+music/*
+!music/README.txt
+fonts/*
+!fonts/README.txt
+crash.log

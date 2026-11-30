@@ -1,0 +1,948 @@
+"""Scenes: turn a slide's "scene" description into moving 3D pictures.
+
+A scene spec (written by the AI writer, editable in the app) looks like:
+
+  {"type": "world", "env": "moon", "camera": "orbit",
+   "objects": [{"model": "lander", "where": "center"},
+               {"model": "astronaut", "where": "left", "action": "walk", "label": "Neil Armstrong"},
+               {"model": "flag", "where": "right"}]}
+
+Other types: globe, bar_chart, pie_chart, timeline, layers, pyramid, process, crowd, solar_system, molecule,
+compare, big_number, title. See TYPES below for their fields.
+"""
+import copy
+import math
+import random
+
+import numpy as np
+
+from . import envs, models as MD
+from .engine import (Camera, Look, merge, box, rounded_box, cylinder, disc, extrude, ico_sphere, uv_sphere, tube, cone,
+                     lathe, rgb, mix, ease, ease_out, ease_back, rot_matrix)
+from .earth import earth_mesh, find_place, point_on_globe
+
+PALETTE = MD.PALETTE
+
+WHERE = {
+    "center": (0, 0, 0), "middle": (0, 0, 0), "left": (-2.4, 0, 0), "right": (2.4, 0, 0), "front": (0, 0, 1.6),
+    "back": (0, 0, -2.6), "front_left": (-1.6, 0, 1.4), "front_right": (1.6, 0, 1.4), "back_left": (-2.6, 0, -2.2),
+    "back_right": (2.6, 0, -2.2), "far_left": (-5.5, 0, -6), "far_right": (5.5, 0, -6), "far": (0, 0, -8),
+    "sky": (0, 4.2, -6), "sky_left": (-4, 4.5, -8), "sky_right": (4, 4.5, -8), "above": (0, 2.6, 0),
+}
+AUTO_SLOTS = ["center", "left", "right", "back_left", "back_right", "front_left", "front_right", "back", "far_left",
+              "far_right"]
+ACTIONS = ["none", "spin", "bob", "pulse", "drive", "walk", "fly", "launch", "orbit", "fall", "grow", "shake",
+           "turn"]
+# models that face +x natively (vehicles, animals) vs +z (people, signs)
+SIDEWAYS = {"car", "truck", "bus", "train", "police_car", "bicycle", "dog", "cat", "cow", "horse", "bird", "fish",
+            "whale", "dinosaur", "elephant", "helicopter", "ship"}
+FLYERS = {"plane", "bird", "helicopter", "comet", "satellite", "rocket"}
+CAMERAS = ["orbit", "push", "rise", "pan", "still", "fly", "low", "top", "pull"]
+
+TYPES = {
+    "world": "env + objects placed by 'where' (any mix of the 150+ models)",
+    "globe": "Earth: places [country/state/city names] get highlighted and pinned; the globe turns to them",
+    "bar_chart": "bars [{label, value}] + unit; 3D bars grow",
+    "pie_chart": "slices [{label, value}]; 3D pie, slices pop out",
+    "timeline": "events [{year, label, model?}]; camera travels along a path",
+    "layers": "layers [labels top to bottom]; shape 'slab' or 'sphere' (cutaway like Earth's layers)",
+    "pyramid": "levels [labels top to bottom]; stacked tiers",
+    "process": "steps [{label, model?}]; pedestals joined by arrows, lit one by one",
+    "crowd": "total (<=60), highlight (how many stand out), label; e.g. '1 in 4 people'",
+    "solar_system": "planets orbiting the Sun (focus: planet name to fly toward)",
+    "molecule": "formula like H2O, CO2, CH4, NH3, O2, NaCl, C6H6, glucose; atoms labelled",
+    "compare": "items [{model, label, size}] side by side on pedestals (sizes 0.2-3 show scale)",
+    "big_number": "number (text like '93%' or '$4.5 billion'), label, model (shown behind)",
+    "title": "a title card: text, models floating around",
+}
+
+
+def _num(v, default=0.0):
+    try:
+        if isinstance(v, str):
+            v = v.replace(",", "").replace("%", "").replace("$", "").strip()
+            mult = 1
+            for k, m in (("trillion", 1e12), ("billion", 1e9), ("million", 1e6), ("thousand", 1e3), ("k", 1e3)):
+                if v.lower().endswith(k):
+                    v, mult = v[: -len(k)].strip(), m
+                    break
+            return float(v) * mult
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def fmt_value(v, unit=""):
+    unit = unit or ""
+    if abs(v) >= 1e9:
+        s = f"{v / 1e9:.1f}".rstrip("0").rstrip(".") + "B"
+    elif abs(v) >= 1e6:
+        s = f"{v / 1e6:.1f}".rstrip("0").rstrip(".") + "M"
+    elif abs(v) >= 1e4:
+        s = f"{v / 1e3:.0f}k"
+    elif abs(v - round(v)) < 1e-6:
+        s = f"{int(round(v)):,}"
+    else:
+        s = f"{v:.1f}"
+    if unit in ("$", "€", "£", "¥"):
+        return unit + s
+    if unit == "%":
+        return s + "%"
+    return f"{s} {unit}".strip()
+
+
+class Obj:
+    def __init__(self, model, pos=(0, 0, 0), rot=0.0, scale=1.0, action="none", appear=0.0, label="", color=None,
+                 shadow=True, focus=True, meshes_fn=None, pop=True):
+        self.model, self.pos, self.rot, self.scale = model, np.array(pos, np.float32), rot, scale
+        self.action, self.appear, self.label, self.color = action or "none", appear, label or "", color
+        self.shadow, self.focus, self.meshes_fn, self.pop = shadow, focus, meshes_fn, pop
+        self._static = None
+        self._checked = False
+
+    def base_meshes(self, t):
+        if self.meshes_fn:
+            return self.meshes_fn(t)
+        if not self._checked:
+            a = MD.build(self.model, 0.0, self.color)
+            b = MD.build(self.model, 0.77, self.color)
+            same = len(a) == len(b) and all(x.v.shape == y.v.shape and np.allclose(x.v, y.v) and
+                                            np.allclose(x.c, y.c) for x, y in zip(a, b))
+            self._static = a if same else None
+            self._checked = True
+        if self._static is not None:
+            return self._static
+        return MD.build(self.model, t, self.color)
+
+
+def _rng(spec):
+    return random.Random(hash(str(spec.get("_seed", "")) + str(spec)) & 0xffffffff)
+
+
+class Scene:
+    def __init__(self, spec, dur=8.0, aspect=16 / 9, seed=0):
+        self.spec = copy.deepcopy(spec or {})
+        self.dur = max(1.0, float(dur))
+        self.aspect = aspect
+        self.seed = seed
+        self.kind = (self.spec.get("type") or "world").lower().replace(" ", "_")
+        if self.kind not in TYPES:
+            self.kind = "world"
+        self.objs = []
+        self.env_name = envs.resolve(self.spec.get("env") or "")
+        self.look = None
+        self.env_meshes = []
+        self.extra_labels = []      # (fn(t) -> (pos, text, alpha))
+        self.big_text = None        # (text, sub) for big_number / title overlays
+        self.target, self.dist, self.base_elev, self.base_azim = np.array([0, 1, 0], np.float32), 7.0, 14.0, -12.0
+        self.fixed_target = False
+        self.cam_mode = (self.spec.get("camera") or "").lower()
+        self.dyn = []               # callables (t) -> [Mesh] for type-specific moving parts
+        getattr(self, "_build_" + self.kind)()
+        if not self.look:
+            self._set_env(self.env_name)
+        self.photo = None
+        ph = self.spec.get("_photo")
+        if isinstance(ph, dict) and ph.get("path") and self.kind in ("world", "compare", "title"):
+            self._add_photo(ph)
+        if self.cam_mode not in CAMERAS:
+            self.cam_mode = random.Random(seed * 7 + len(str(spec))).choice(["orbit", "push", "rise", "pan", "orbit"])
+        if not self.fixed_target:
+            self._frame_focus()
+
+    # ------------------------------------------------------------ helpers
+    def _set_env(self, name):
+        self.env_name = envs.resolve(name)
+        self.look, meshes = envs.build(self.env_name, self.seed + 1, 0.0)
+        self.env_meshes = self._group(meshes)
+        self.env_animated = self.env_name in envs.ANIMATED
+        self._env_cache = (None, None)
+
+    @staticmethod
+    def _group(meshes):
+        groups = {}
+        for m in meshes:
+            k = (m.emissive, m.double, round(m.alpha, 2), round(m.shine, 2), m.shadow, m.order, m.bias)
+            groups.setdefault(k, []).append(m)
+        return [merge(g) for g in groups.values()]
+
+    def _env_at(self, t):
+        if not self.env_animated:
+            return self.env_meshes
+        q = round(t * 12) / 12
+        if self._env_cache[0] != q:
+            _, meshes = envs.build(self.env_name, self.seed + 1, q)
+            self._env_cache = (q, self._group(meshes))
+        return self._env_cache[1]
+
+    def _stagger(self, i, n, start=0.25, span=None):
+        span = min(self.dur * 0.35, 2.4) if span is None else span
+        return start + (span * i / max(1, n - 1) if n > 1 else 0)
+
+    def _frame_focus(self):
+        pts = []
+        for o in self.objs:
+            if not o.focus:
+                continue
+            ms = self._obj_meshes(o, self.dur * 0.9 if o.meshes_fn else 0.0, full=True, still=True)
+            for m in ms:
+                if len(m.v):
+                    pts.append(m.v.min(axis=0))
+                    pts.append(m.v.max(axis=0))
+        if not pts:
+            self.target, self.dist = np.array([0, 1, 0], np.float32), 7.0
+            return
+        P = np.array(pts)
+        lo, hi = P.min(axis=0), P.max(axis=0)
+        c = (lo + hi) / 2
+        half = (hi - lo) / 2
+        r = max(half[0] * 1.05, half[1] * (1.0 if self.aspect >= 1 else 0.6), half[2] * 0.7, 0.9)
+        self.target = np.array([c[0], max(0.6, c[1] * 0.95), c[2]], np.float32)
+        fov = 38.0
+        self.dist = float(np.clip(r / math.tan(math.radians(fov / 2)) * 1.1 + half[2] * 0.6, 5.0, 26))
+
+    def _add_photo(self, ph):
+        """A real picture in a white frame on an easel, standing in the scene next to the 3D objects."""
+        aspect = float(np.clip(ph.get("aspect", 1.5), 0.6, 2.0))
+        h = 2.2 if aspect < 1.4 else 1.9
+        w = h * aspect
+        xs = [float(o.pos[0]) for o in self.objs if o.focus] or [0.0]
+        x = max(xs) + 1.4 + w / 2
+        pos = np.array([x, 1.15 + h / 2, 0.6], np.float32)
+        rot = (0.0, -18.0, 0.0)
+        frame = rounded_box(w + 0.22, h + 0.22, 0.08, 0.03, 2, "#fbfbf8", center_y=True, shine=0.2)
+        legs = [tube([(-w * 0.3, -h / 2, -0.06), (-w * 0.38, -(1.15 + h / 2), 0.25)], 0.03, 6, "#8d6e63"),
+                tube([(w * 0.3, -h / 2, -0.06), (w * 0.38, -(1.15 + h / 2), 0.25)], 0.03, 6, "#8d6e63"),
+                tube([(0, -h / 2, -0.06), (0, -(1.15 + h / 2), -0.55)], 0.03, 6, "#8d6e63")]
+        appear = float(ph.get("appear", 0.5))
+        self.photo = {"path": ph["path"], "w": w, "h": h, "pos": pos, "rot": rot, "appear": appear,
+                      "credit": ph.get("credit", ""), "caption": ph.get("caption", "")}
+
+        def fn(t):
+            k = ease_back(min(1.0, max(0.0, t - appear) / 0.5))
+            if k <= 0:
+                return []
+            return [m.moved((0, 0, 0), (0, 0, 0), k).moved(tuple(pos), rot) for m in [frame] + legs]
+        self.objs.append(Obj("cube", (0, 0, 0), 0, 1.0, appear=0.0, pop=False, focus=True, meshes_fn=fn))
+        if ph.get("caption"):
+            cap = " ".join(str(ph["caption"]).split()[:6])
+            self.extra_labels.append(lambda t: ((float(pos[0]), float(pos[1] + h / 2 + 0.25), float(pos[2])), cap,
+                                                min(1.0, max(0.0, t - appear - 0.5) / 0.4)) if t > appear + 0.5
+                                     else None)
+        if not self.fixed_target:
+            self._frame_focus()
+
+    def photo_quad(self, t):
+        """World corners (top-left, top-right, bottom-right, bottom-left) of the picture, and its pop-in scale."""
+        p = self.photo
+        if not p:
+            return None
+        k = ease_back(min(1.0, max(0.0, t - p["appear"]) / 0.5))
+        if k <= 0.02:
+            return None
+        w, h = p["w"] / 2, p["h"] / 2
+        local = np.array([(-w, h, 0.045), (w, h, 0.045), (w, -h, 0.045), (-w, -h, 0.045)], np.float32) * k
+        R = rot_matrix(p["rot"])
+        return local @ R.T + p["pos"], k
+
+    # ------------------------------------------------------------ per-object motion
+    def _obj_meshes(self, o, t, full=False, still=False):
+        lt = t - o.appear
+        if lt < 0 and not full:
+            return []
+        base = o.base_meshes(max(0.0, t))
+        pos = o.pos.copy()
+        rot = [0.0, float(o.rot), 0.0]
+        sc = o.scale
+        a = "none" if still and o.action in ("walk", "launch", "fall", "grow", "orbit") else o.action
+        d = self.dur
+        if a == "spin":
+            rot[1] += t * 45
+        elif a == "turn":
+            rot[1] += 30 * math.sin(t * 0.8)
+        elif a == "bob":
+            pos[1] += 0.18 * math.sin(t * 2.2)
+        elif a == "pulse":
+            sc = sc * (1 + 0.07 * math.sin(t * 4))
+        elif a == "shake":
+            rot[2] += 6 * math.sin(t * 25) * max(0, math.sin(t * 2))
+        elif a in ("drive", "walk"):
+            k = t / d
+            span = 9.0 if a == "drive" else 2.0
+            pos[0] = o.pos[0] - span / 2 + span * k
+            rot[1] = 0.0 if o.model in SIDEWAYS else 90.0
+        elif a == "fly":
+            k = t / d
+            pos[0] = -7 + 14 * k
+            pos[1] = max(o.pos[1], 2.2) + 0.3 * math.sin(t * 1.5)
+            rot[1] = 0.0 if o.model in SIDEWAYS or o.model == "plane" else 90.0
+            if o.model == "plane":
+                rot[1] = 0.0
+        elif a == "launch":
+            k = max(0.0, t / d - 0.25)
+            pos[1] += 9 * k ** 2
+        elif a == "orbit":
+            R = max(1.2, float(np.linalg.norm(o.pos[[0, 2]])))
+            ang = t * 0.6 + math.atan2(o.pos[2], o.pos[0])
+            pos[0], pos[2] = R * math.cos(ang), R * math.sin(ang)
+            rot[1] = -math.degrees(ang)
+        elif a == "fall":
+            k = ease_out(min(1.0, max(0.0, lt) / 0.9))
+            pos[1] += 5 * (1 - k)
+        elif a == "grow":
+            k = ease(min(1.0, max(0.0, lt) / max(1.0, d * 0.6)))
+            sc = (sc[0], sc[1] * (0.1 + 0.9 * k), sc[2]) if np.ndim(sc) else (sc, sc * (0.1 + 0.9 * k), sc)
+        if o.pop and not full and a not in ("fall",):
+            k = ease_back(min(1.0, lt / 0.45))
+            if k < 0.999:
+                sc = tuple(np.array(sc if np.ndim(sc) else (sc, sc, sc)) * max(0.001, k))
+        out = []
+        for m in base:
+            mm = m.moved(pos, tuple(rot), sc)
+            if not o.shadow:
+                mm.shadow = False
+            out.append(mm)
+        return out
+
+    # ------------------------------------------------------------ public
+    def frame(self, t):
+        meshes = list(self._env_at(t))
+        labels = []
+        for o in self.objs:
+            ms = self._obj_meshes(o, t)
+            meshes += ms
+            if o.label and ms and t >= o.appear + 0.35:
+                top = max(float(m.v[:, 1].max()) for m in ms if len(m.v))
+                cx = np.mean([m.v.mean(axis=0) for m in ms if len(m.v)], axis=0)
+                labels.append(((float(cx[0]), top + 0.15, float(cx[2])), o.label,
+                               min(1.0, (t - o.appear - 0.35) / 0.4)))
+        for fn in self.dyn:
+            meshes += [m for m in fn(t) if m is not None]
+        for fn in self.extra_labels:
+            r = fn(t)
+            if r:
+                labels.extend(r if isinstance(r, list) else [r])
+        return meshes, self.camera(t), self.look, labels
+
+    def camera(self, t):
+        k = ease(t / self.dur)
+        tg, dist, el, az = self.target.copy(), self.dist, self.base_elev, self.base_azim
+        m = self.cam_mode
+        if m == "orbit":
+            az += -22 + 44 * k
+        elif m == "push":
+            dist *= 1.18 - 0.3 * k
+            az += 6 * k
+        elif m == "pull":
+            dist *= 0.85 + 0.3 * k
+        elif m == "rise":
+            el = 4 + 26 * k
+            az += 10 * k
+        elif m == "pan":
+            tg = tg + np.array([-0.9 + 1.8 * k, 0, 0], np.float32)
+            az += -8 + 16 * k
+        elif m == "fly":
+            kk = ease_out(min(1.0, t / max(2.5, self.dur * 0.6)))
+            dist *= 2.2 - 1.2 * kk
+            el = 40 - 26 * kk
+            az += 50 * (1 - kk)
+        elif m == "low":
+            el = 2 + 8 * k
+            dist *= 0.9
+            tg = tg + np.array([0, 0.2, 0], np.float32)
+        elif m == "top":
+            el = 55 - 10 * k
+            az += 20 * k
+        else:  # still: a gentle drift so it never looks frozen
+            az += 4 * math.sin(t * 0.25)
+            el += 1.5 * math.sin(t * 0.18)
+        for o in self.objs:
+            if o.action == "launch" and o.focus:
+                rise = 9 * max(0.0, t / self.dur - 0.25) ** 2
+                tg = tg + np.array([0, 0.55 * rise, 0], np.float32)
+                break
+        fov = 38.0
+        return Camera.orbit(tg, dist, az, el, fov)
+
+    # ------------------------------------------------------------ builders
+    def _build_world(self):
+        objs = self.spec.get("objects") or []
+        if isinstance(objs, dict):
+            objs = [objs]
+        if not objs and self.spec.get("model"):
+            objs = [{"model": self.spec["model"], "label": self.spec.get("label", "")}]
+        used = {}
+        n_main = 0
+        items = []
+        for i, od in enumerate(objs[:9]):
+            if isinstance(od, str):
+                od = {"model": od}
+            if not isinstance(od, dict):
+                continue
+            name = MD.resolve(od.get("model") or od.get("name") or "")
+            if not name:
+                continue
+            where = (od.get("where") or od.get("position") or "").lower().replace(" ", "_").replace("-", "_")
+            if where not in WHERE:
+                where = next((s for s in AUTO_SLOTS if s not in used), "back")
+            count = int(max(1, min(12, _num(od.get("count", 1), 1))))
+            items.append((name, where, count, od))
+            used[where] = used.get(where, 0) + 1
+        slot_seen = {}
+        appear_i = 0
+        total = sum(c for _, _, c, _ in items) or 1
+        for name, where, count, od in items:
+            base = np.array(WHERE[where], np.float32)
+            k0 = slot_seen.get(where, 0)
+            slot_seen[where] = k0 + count
+            size = float(np.clip(_num(od.get("size", 1.0), 1.0), 0.2, 4.0))
+            action = (od.get("action") or "none").lower()
+            if action not in ACTIONS:
+                action = "none"
+            if action == "none" and name in FLYERS and where.startswith("sky"):
+                action = "fly" if name != "satellite" else "bob"
+            far = where.startswith("far") or where.startswith("sky")
+            for j in range(count):
+                off = np.zeros(3, np.float32)
+                kk = k0 + j
+                if kk:
+                    ang = kk * 2.4
+                    rad = 0.95 * math.sqrt(kk) * size
+                    off = np.array([rad * math.cos(ang), 0, rad * math.sin(ang) * 0.7], np.float32)
+                pos = base + off
+                turn = 0.0
+                if name in SIDEWAYS:
+                    turn = -25.0 if pos[0] < -0.5 else (205.0 if pos[0] > 0.5 else -30.0)
+                else:
+                    turn = 25.0 if pos[0] < -0.5 else (-25.0 if pos[0] > 0.5 else 0.0)
+                turn = float(_num(od.get("turn", turn), turn))
+                scale = size * (2.2 if far and not where.startswith("sky") else 1.0)
+                appear = float(_num(od.get("appear"), -1)) if od.get("appear") is not None else \
+                    self._stagger(appear_i, total)
+                appear_i += 1
+                self.objs.append(Obj(name, pos, turn, scale, action, appear, od.get("label", "") if j == 0 else "",
+                                     od.get("color"), shadow=not where.startswith("sky"),
+                                     focus=not far and action not in ("fly", "drive")))
+        if not self.objs:
+            self.objs.append(Obj("lightbulb", (0, 0, 0), 0, 1.0, "spin"))
+        self._set_env(self.spec.get("env") or "studio")
+
+    def _build_globe(self):
+        self._set_env(self.spec.get("env") or "space")
+        places = self.spec.get("places") or self.spec.get("highlight") or []
+        if isinstance(places, str):
+            places = [places]
+        found = []
+        for p in places[:6]:
+            r = find_place(p)
+            if r:
+                found.append((p, r))
+        hl = tuple(r[3]["name"] for _, r in found if r[2] in ("country", "us_state"))
+        points = []
+        for name, r in found:
+            points.append((r[1], r[0], name))
+        for pt in (self.spec.get("points") or [])[:6]:
+            if isinstance(pt, dict) and "lat" in pt and "lon" in pt:
+                points.append((_num(pt["lat"]), _num(pt["lon"]), pt.get("label", "")))
+        R, C = 1.6, np.array([0, 1.9, 0], np.float32)
+        if points:
+            lat0 = float(np.mean([p[0] for p in points]))
+            lon0 = float(np.mean([p[1] for p in points]))
+        else:
+            lat0, lon0 = 20.0, float(self.spec.get("lon", 0) or 0)
+        stops = [(p[0], p[1]) for p in points] or [(lat0, lon0)]
+        start = stops[0][1] + 70
+        seg = max(1.6, self.dur * 0.75 / len(stops))
+
+        def spin(t):
+            if not points:
+                return -(start - 70) - t * 8, -lat0 * 0.6
+            i = min(len(stops) - 1, int(t / seg))
+            k = ease(min(1.0, (t - i * seg) / min(1.4, seg * 0.8)))
+            la0, lo0 = (stops[i - 1] if i else (lat0 * 0.3, start))
+            la1, lo1 = stops[i]
+            d = (lo1 - lo0 + 540) % 360 - 180
+            return -(lo0 + d * k), -(la0 + (la1 - la0) * k) * 0.6
+
+        def globe(t):
+            ry, tilt = spin(t)
+            m = earth_mesh(R, ry, hl, detail=2).moved((0, 0, 0), (tilt, 0, 0)).moved(tuple(C))
+            out = [m]
+            out.append(ico_sphere(R * 1.06, 2, "#9bd1ff", alpha=0.18, shadow=False, emissive=True).moved(tuple(C)))
+            for i, (la, lo, _) in enumerate(points):
+                p = point_on_globe(la, lo, R, ry, tilt)
+                n = p / (np.linalg.norm(p) + 1e-9)
+                pop = ease_back(min(1.0, max(0.0, t - 0.8 - 0.3 * i) / 0.4))
+                if pop <= 0:
+                    continue
+                top = C + n * (R + 0.35 * pop)
+                out.append(tube([C + n * R, top], 0.022, 6, "#ffffff", emissive=True, shadow=False))
+                out.append(ico_sphere(0.07 * pop + 0.001, 1, PALETTE[(i + 1) % len(PALETTE)], emissive=True,
+                                      shadow=False).moved(tuple(top)))
+            return out
+        self.dyn.append(globe)
+
+        def labs(t):
+            ry, tilt = spin(t)
+            out = []
+            for i, (la, lo, name) in enumerate(points):
+                p = point_on_globe(la, lo, R, ry, tilt)
+                if not name or p[2] < R * 0.25:
+                    continue
+                n = p / (np.linalg.norm(p) + 1e-9)
+                a = min(1.0, max(0.0, t - 1.1 - 0.3 * i) / 0.4)
+                if a > 0:
+                    out.append((tuple(C + n * (R + 0.4)), name, a))
+            return out
+        self.extra_labels.append(labs)
+        self.target, self.dist = C + np.array([0, 0.35, 0], np.float32), 7.0 if self.aspect >= 1 else 8.4
+        self.base_elev, self.base_azim = 6.0, 0.0
+        self.fixed_target = True
+        if self.cam_mode not in ("push", "still", "pull"):
+            self.cam_mode = "push"
+        self.look.floor_on = self.look.floor_on and self.env_name not in ("space",)
+
+    def _bars(self, key="bars"):
+        bars = self.spec.get(key) or self.spec.get("data") or self.spec.get("values") or []
+        out = []
+        for b in bars[:8]:
+            if isinstance(b, dict):
+                out.append((str(b.get("label", b.get("name", ""))), _num(b.get("value", b.get("y", 0)))))
+            elif isinstance(b, (list, tuple)) and len(b) >= 2:
+                out.append((str(b[0]), _num(b[1])))
+        return out or [("A", 3), ("B", 5), ("C", 8)]
+
+    def _build_bar_chart(self):
+        self._set_env(self.spec.get("env") or "studio")
+        bars = self._bars()
+        unit = self.spec.get("unit", "")
+        mx = max(abs(v) for _, v in bars) or 1
+        n = len(bars)
+        gap = 1.05
+        w = 0.7
+        width = (n - 1) * gap
+        base = rounded_box(width + 1.4, 0.12, 1.4, 0.05, 2, "#e9ecef")
+        self.objs.append(Obj("cube", (0, 0, 0), 0, 1.0, appear=0.0, pop=False, meshes_fn=lambda t: [base]))
+        for i, (lab, v) in enumerate(bars):
+            h = 3.0 * abs(v) / mx + 0.05
+            x = -width / 2 + i * gap
+            col = self.spec.get("colors", PALETTE)[i % len(PALETTE)] if isinstance(self.spec.get("colors"),
+                                                                                    list) else PALETTE[i % 10]
+            start = self._stagger(i, n, 0.3, min(1.6, self.dur * 0.3))
+
+            def bar(t, h=h, x=x, col=col, start=start):
+                k = ease_out(min(1.0, max(0.0, t - start) / 1.1))
+                if k <= 0:
+                    return []
+                return [rounded_box(w, max(0.02, h * k), w, min(0.08, h * k / 2.1), 2, col, shine=0.5).moved(
+                    (x, 0.12, 0))]
+            self.dyn.append(bar)
+
+            def lab_fn(t, h=h, x=x, start=start, lab=lab, v=v):
+                k = ease_out(min(1.0, max(0.0, t - start) / 1.1))
+                a = min(1.0, max(0.0, t - start - 0.7) / 0.4)
+                return ((x, 0.12 + h * k + 0.25, 0), f"{lab}\n{fmt_value(v, unit)}" if lab else fmt_value(v, unit),
+                        a) if a > 0 else None
+            self.extra_labels.append(lab_fn)
+        self.target = np.array([0, 1.5, 0], np.float32)
+        self.dist = max(6.5, width * 1.35 + 3.5) * (1.0 if self.aspect >= 1 else 1.05)
+        self.base_elev = 12
+        self.fixed_target = True
+
+    def _build_pie_chart(self):
+        self._set_env(self.spec.get("env") or "studio")
+        sl = self._bars("slices")
+        tot = sum(max(0, v) for _, v in sl) or 1
+        a0 = math.pi / 2
+        R = 1.6
+        for i, (lab, v) in enumerate(sl):
+            frac = max(0, v) / tot
+            a1 = a0 - frac * 2 * math.pi
+            mid = (a0 + a1) / 2
+            pts = [(0, 0)] + [(R * math.cos(a), R * math.sin(a)) for a in np.linspace(a0, a1, max(3, int(frac * 64)))]
+            col = PALETTE[i % 10]
+            start = self._stagger(i, len(sl), 0.3, min(1.5, self.dur * 0.3))
+            wedge = extrude(pts, 0.45, col, shine=0.4)
+
+            def fn(t, wedge=wedge, mid=mid, start=start, i=i):
+                k = ease_back(min(1.0, max(0.0, t - start) / 0.5))
+                if k <= 0:
+                    return []
+                pop = 0.25 if i == 0 else 0.06
+                return [wedge.moved((pop * math.cos(mid), pop * math.sin(mid), 0), (0, 0, 0), (1, 1, k)).moved(
+                    (0, 0.25, 0), (-90, 0, 0)).moved((0, 0, 0), (0, t * 6, 0))]
+            self.dyn.append(fn)
+
+            def lab_fn(t, mid=mid, start=start, lab=lab, frac=frac):
+                a = min(1.0, max(0.0, t - start - 0.4) / 0.4)
+                if a <= 0:
+                    return None
+                p = np.array([R * 1.15 * math.cos(mid), 0.5, -R * 1.15 * math.sin(mid)], np.float32)
+                p = rot_matrix((0, t * 6, 0)) @ p
+                return (tuple(p), f"{lab}\n{round(frac * 100)}%", a)
+            self.extra_labels.append(lab_fn)
+            a0 = a1
+        self.target = np.array([0, 0.3, 0], np.float32)
+        self.dist, self.base_elev = (6.2 if self.aspect >= 1 else 8.0), 38
+        self.fixed_target = True
+        if self.cam_mode in ("rise", "low", "top", "fly"):
+            self.cam_mode = "orbit"
+
+    def _build_timeline(self):
+        self._set_env(self.spec.get("env") or "studio")
+        evs = self.spec.get("events") or []
+        evs = [e if isinstance(e, dict) else {"label": str(e)} for e in evs][:7] or [{"year": "?", "label": "Start"}]
+        n = len(evs)
+        gap = 3.2
+        L = (n - 1) * gap
+        road = box(L + 4.0, 0.06, 0.6, "#adb5bd", shadow=False)
+        self.objs.append(Obj("cube", (0, 0, 0), 0, 1.0, pop=False, focus=False, meshes_fn=lambda t: [road]))
+        for i, e in enumerate(evs):
+            x = -L / 2 + i * gap
+            model = MD.resolve(e.get("model") or "") or "flag"
+            st = max(0.2, (i - 0.4) / max(1, n - 1) * self.dur * 0.7 + 0.2) if n > 1 else 0.2
+            disk = cylinder(0.45, 0.1, 24, PALETTE[i % 10], shine=0.6)
+            self.objs.append(Obj("cube", (x, 0, 0), 0, 1.0, appear=st, focus=False, meshes_fn=lambda t, d=disk: [d]))
+            year, lab = str(e.get("year", e.get("date", ""))), str(e.get("label", e.get("text", "")))
+            self.objs.append(Obj(model, (x, 0.1, 0), 0, 1.0, "turn", st, (year + "\n" + lab).strip(),
+                                 e.get("color"), focus=False))
+        self.fixed_target = True
+        self.dist = 7.5 if self.aspect >= 1 else 9.5
+        self.base_elev, self.base_azim = 12, -14
+
+        def cam(t):
+            kl = min(1.0, max(0.0, t - 0.2) / (self.dur * 0.7)) * (n - 1)
+            i = min(n - 2, int(kl)) if n > 1 else 0
+            k = (i + ease(kl - i)) / max(1, n - 1) if n > 1 else 0.0
+            tg = np.array([-L / 2 + L * k, 1.0, 0], np.float32)
+            return Camera.orbit(tg, self.dist, self.base_azim + 10 * k, self.base_elev, 38)
+        self.camera = cam
+
+    def _build_layers(self, pyramid=False):
+        self._set_env(self.spec.get("env") or "studio")
+        layers = self.spec.get("layers") or self.spec.get("levels") or self.spec.get("items") or []
+        layers = [str(x.get("label", x) if isinstance(x, dict) else x) for x in layers][:7] or ["Top", "Middle",
+                                                                                                "Bottom"]
+        n = len(layers)
+        shape = (self.spec.get("shape") or ("pyramid" if pyramid else "slab")).lower()
+        if shape == "sphere":
+            self._layers_sphere(layers)
+            return
+        th = 0.45
+        for i, lab in enumerate(reversed(layers)):  # bottom first
+            k = i / max(1, n - 1)
+            w = 3.4 - (2.6 * k if shape == "pyramid" else 0.0)
+            d = 2.2 - (1.6 * k if shape == "pyramid" else 0.0)
+            y = i * (th + (0.02 if shape == "pyramid" else 0.12))
+            col = PALETTE[(n - 1 - i) % 10]
+            st = self._stagger(i, n, 0.2, min(2.0, self.dur * 0.35))
+            slab = rounded_box(w, th, d, 0.08, 2, col, shine=0.4)
+
+            def fn(t, slab=slab, y=y, st=st):
+                k2 = ease_out(min(1.0, max(0.0, t - st) / 0.6))
+                if k2 <= 0:
+                    return []
+                return [slab.moved((0, y + 2.5 * (1 - k2), 0))]
+            self.dyn.append(fn)
+
+            def lab_fn(t, y=y, st=st, lab=lab, w=w, d=d):
+                a = min(1.0, max(0.0, t - st - 0.4) / 0.4)
+                return ((w / 2 - 0.1, y + th * 0.6, d / 2 - 0.1), lab, a) if a > 0 else None
+            self.extra_labels.append(lab_fn)
+        top = n * (th + 0.12)
+        self.target = np.array([0.3, top / 2, 0], np.float32)
+        self.dist = max(7.0, top * 2.0) * (1 if self.aspect >= 1 else 1.3)
+        self.base_elev, self.base_azim = 18, -20
+        self.fixed_target = True
+
+    def _layers_sphere(self, layers):
+        """A ball cut in half toward the camera: the cut face shows every layer as a ring (like Earth's layers)."""
+        n = len(layers)
+        R = 1.9
+        C = np.array([0, 2.0, 0], np.float32)
+        cols = self.spec.get("colors") or ["#6d4c41", "#e76f51", "#f4a261", "#ffb703", "#fff3b0", "#ffffff"]
+        shell = uv_sphere(R, 48, 24, cols[0])
+        tri = shell.v[shell.f].mean(axis=1)
+        keep = tri[:, 2] < 0.02
+        shell.f, shell.c = shell.f[keep], shell.c[keep]
+        shell.double = True
+        radii = [R * (1 - i / (n + 0.4)) for i in range(n)]
+        st0 = 0.2
+
+        def fn(t):
+            k0 = ease_back(min(1.0, max(0.0, t - st0) / 0.5))
+            out = [shell.moved(tuple(C), (0, 0, 0), max(0.001, k0))] if k0 > 0 else []
+            for i, r in enumerate(radii):
+                st = self._stagger(i, n, 0.5, min(2.2, self.dur * 0.4))
+                k = ease_out(min(1.0, max(0.0, t - st) / 0.5))
+                if k <= 0:
+                    continue
+                col = cols[i % len(cols)]
+                d = disc(r * k, 64, mix(col, "#ffffff", 0.08), shine=0.2, shadow=False)
+                d = d.moved((0, 0, 0), (90, 0, 0)).moved((C[0], C[1], C[2] + 0.004 * (i + 1)))
+                d.order = 1 + i
+                out.append(d)
+            return out
+        self.dyn.append(fn)
+        for i, lab in enumerate(layers):
+            r_out = radii[i]
+            r_in = radii[i + 1] if i + 1 < n else 0.0
+            rm = (r_out + r_in) / 2
+            st = self._stagger(i, n, 0.5, min(2.2, self.dur * 0.4))
+
+            def lab_fn(t, rm=rm, st=st, lab=lab, i=i):
+                a = min(1.0, max(0.0, t - st - 0.4) / 0.4)
+                ang = math.radians(28 - 22 * i)
+                p = C + np.array([rm * math.cos(ang), rm * math.sin(ang), 0.05], np.float32)
+                return (tuple(p), lab, a) if a > 0 else None
+            self.extra_labels.append(lab_fn)
+        self.target, self.dist = C + np.array([0.5, 0, 0], np.float32), 7.2 if self.aspect >= 1 else 9.0
+        self.base_elev, self.base_azim = 8, 10
+        self.fixed_target = True
+        if self.cam_mode not in ("still", "push", "pull"):
+            self.cam_mode = "still"
+
+    def _build_pyramid(self):
+        self._build_layers(pyramid=True)
+
+    def _build_process(self):
+        self._set_env(self.spec.get("env") or "studio")
+        steps = self.spec.get("steps") or []
+        steps = [s if isinstance(s, dict) else {"label": str(s)} for s in steps][:5] or [{"label": "Step 1"},
+                                                                                         {"label": "Step 2"}]
+        n = len(steps)
+        gap = 2.6 if self.aspect >= 1 else 2.1
+        L = (n - 1) * gap
+        for i, s in enumerate(steps):
+            x = -L / 2 + i * gap
+            st = (i / max(1, n - 1)) * min(self.dur * 0.6, 4.0) + 0.2
+            col = PALETTE[i % 10]
+            ped = cylinder(0.75, 0.25, 32, mix(col, "#fff", 0.55))
+            self.objs.append(Obj("cube", (x, 0, 0), 0, 1.0, appear=st, meshes_fn=lambda t, p=ped: [p]))
+            model = MD.resolve(s.get("model") or "") or ["lightbulb", "gear", "rocket", "trophy", "checkmark"][i % 5]
+            self.objs.append(Obj(model, (x, 0.25, 0), 0, 0.75, "turn", st + 0.15, color=None))
+            lab = str(s.get("label", ""))
+
+            def lab_fn(t, x=x, st=st, lab=lab, i=i):
+                a = min(1.0, max(0.0, t - st - 0.4) / 0.4)
+                return ((x, -0.15, 0.9), f"{i + 1}. {lab}", a) if a > 0 else None
+            self.extra_labels.append(lab_fn)
+            if i < n - 1:
+                ar = extrude([(0, -0.08), (0.55, -0.08), (0.55, -0.2), (0.8, 0), (0.55, 0.2), (0.55, 0.08), (0, 0.08)],
+                             0.14, "#adb5bd").moved((0, 0, 0), (-90, 0, 0))
+
+                def afn(t, ar=ar, x=x, st=st):
+                    k = ease_out(min(1.0, max(0.0, t - st - 0.4) / 0.4))
+                    return [ar.moved((x + 0.85, 0.15, 0), (0, 0, 0), (max(0.01, k), 1, 1))] if k > 0 else []
+                self.dyn.append(afn)
+        self.target = np.array([0, 1.0, 0], np.float32)
+        self.dist = max(6.0, L * 1.2 + 3.0) * (1 if self.aspect >= 1 else 1.15)
+        self.base_elev = 15
+        self.fixed_target = True
+
+    def _build_crowd(self):
+        self._set_env(self.spec.get("env") or "studio")
+        total = int(np.clip(_num(self.spec.get("total", 20), 20), 2, 60))
+        hl = self.spec.get("highlight", 1)
+        if isinstance(hl, str) and "in" in hl:
+            a, _, b = hl.partition("in")
+            hl = round(total * _num(a, 1) / max(1, _num(b, 4)))
+        hl = int(np.clip(_num(hl, 1), 0, total))
+        cols = int(math.ceil(math.sqrt(total * 1.6)))
+        rng = random.Random(total * 31 + hl)
+        chosen = set(rng.sample(range(total), hl))
+        for i in range(total):
+            r, c = divmod(i, cols)
+            x = (c - (cols - 1) / 2) * 0.75
+            z = -r * 0.85 + 0.9
+            on = i in chosen
+            st = 0.15 + 0.8 * rng.random()
+            o = Obj("person", (x, 0, z), 0, 0.65, "none", st, color="#ef476f" if on else "#adb5bd", focus=True)
+            self.objs.append(o)
+            if on:
+                o2 = Obj("person", (x, 0, z), 0, 0.65, "bob", 1.6 + 0.2 * rng.random(), color="#ef476f",
+                         focus=False)
+                self.objs[-1] = o
+                o.action = "none"
+        if self.spec.get("label"):
+            lab = str(self.spec["label"])
+            rows = (total - 1) // cols + 1
+            self.extra_labels.append(lambda t: ((0, 2.0, -rows * 0.4), lab, min(1.0, max(0.0, t - 1.4) / 0.4))
+                                     if t > 1.4 else None)
+        self.base_elev = 24
+
+    def _build_solar_system(self):
+        self._set_env("space")
+        self.look.floor_on = False
+        planets = [("Mercury", 0.12, "#b5b5b5", 1.6), ("Venus", 0.2, "#e9c46a", 2.2), ("Earth", 0.22, "#4895ef", 2.9),
+                   ("Mars", 0.16, "#c1440e", 3.6), ("Jupiter", 0.55, "#d4a373", 5.0), ("Saturn", 0.45, "#e9d8a6", 6.4),
+                   ("Uranus", 0.3, "#90e0ef", 7.6), ("Neptune", 0.3, "#4361ee", 8.6)]
+        focus = (self.spec.get("focus") or "").lower()
+        sun = MD.build("sun")
+
+        def fn(t):
+            out = [m.moved((0, 0, 0), (0, 0, 0), 1.0) for m in MD.m_sun(t)]
+            out = [m.moved((0, -1.3, 0)) for m in out]
+            for i, (name, r, col, R) in enumerate(planets):
+                orbit = [(R * math.cos(a), 0, R * math.sin(a)) for a in np.linspace(0, 2 * math.pi, 72, endpoint=False)]
+                out.append(tube(orbit, 0.008, 3, "#ffffff", closed=True, emissive=True, alpha=0.35, shadow=False))
+                ang = t * 0.9 / math.sqrt(R) + i * 1.7
+                p = (R * math.cos(ang), 0, R * math.sin(ang))
+                if name == "Earth":
+                    out.append(earth_mesh(r, t * 30).moved(p))
+                else:
+                    out.append(uv_sphere(r, 18, 10, col, shine=0.4).moved(p))
+                if name == "Saturn":
+                    out.append(disc(r * 1.9, 40, "#e9d8a6", r_in=r * 1.3, double=True, alpha=0.8, shadow=False)
+                               .moved(p, (20, 0, 10)))
+            return out
+        self.dyn.append(fn)
+
+        def labs(t):
+            out = []
+            for i, (name, r, col, R) in enumerate(planets):
+                ang = t * 0.9 / math.sqrt(R) + i * 1.7
+                a = min(1.0, max(0.0, t - 0.6 - 0.15 * i) / 0.4)
+                if a > 0 and (not focus or focus == name.lower()):
+                    out.append(((R * math.cos(ang), r + 0.25, R * math.sin(ang)), name, a))
+            return out
+        self.extra_labels.append(labs)
+        self.target = np.array([0, 0, 0], np.float32)
+        self.dist, self.base_elev = (17.0 if self.aspect >= 1 else 22.0), 28
+        if focus:
+            for i, (name, r, col, R) in enumerate(planets):
+                if name.lower() == focus:
+                    def cam(t, R=R, i=i, r=r):
+                        ang = t * 0.9 / math.sqrt(R) + i * 1.7
+                        p = np.array([R * math.cos(ang), 0, R * math.sin(ang)], np.float32)
+                        k = ease(min(1.0, t / max(2.0, self.dur * 0.6)))
+                        tg = p * k
+                        d = self.dist * (1 - k) + max(2.2, r * 9) * k
+                        return Camera.orbit(tg, d, -math.degrees(ang) * k + 20, 28 - 14 * k, 38)
+                    self.camera = cam
+        self.fixed_target = True
+        if self.cam_mode in ("pan", "low", "top"):
+            self.cam_mode = "orbit"
+
+    def _build_molecule(self):
+        from .molecules import molecule_meshes, atoms_of
+        self._set_env(self.spec.get("env") or "dark")
+        f = self.spec.get("formula") or self.spec.get("name") or "H2O"
+        C = np.array([0, 1.8, 0], np.float32)
+        sc = 1.4
+        self.dyn.append(lambda t: [m.moved((0, 0, 0), (0, 0, 0), sc).moved(tuple(C)) for m in molecule_meshes(f, t)])
+        if self.spec.get("labels", True):
+            def labs(t):
+                out = []
+                for i, (el, p) in enumerate(atoms_of(f)):
+                    q = rot_matrix((t * 8, t * 25, 0)) @ p * sc + C
+                    a = min(1.0, max(0.0, t - 0.6 - 0.12 * i) / 0.4)
+                    if a > 0 and i < 8 and el != "H":
+                        out.append((tuple(q + np.array([0, 0.45, 0])), el, a))
+                return out
+            self.extra_labels.append(labs)
+        self.target, self.dist = C, 6.0 if self.aspect >= 1 else 7.5
+        self.fixed_target = True
+
+    def _build_compare(self):
+        self._set_env(self.spec.get("env") or "studio")
+        items = self.spec.get("items") or self.spec.get("objects") or []
+        items = [it if isinstance(it, dict) else {"model": str(it)} for it in items][:4] or [{"model": "car"},
+                                                                                            {"model": "bus"}]
+        n = len(items)
+        sizes = [float(np.clip(_num(it.get("size", 1), 1), 0.15, 3.5)) for it in items]
+        xs = []
+        x = 0.0
+        for i, s in enumerate(sizes):
+            w = max(1.6, 1.5 * s)
+            xs.append(x + w / 2)
+            x += w + 0.6
+        off = x / 2
+        for i, it in enumerate(items):
+            px = xs[i] - off
+            col = PALETTE[i % 10]
+            ped = cylinder(max(0.8, 0.8 * sizes[i]), 0.2, 32, mix(col, "#fff", 0.6))
+            st = self._stagger(i, n, 0.2, 1.0)
+            self.objs.append(Obj("cube", (px, 0, 0), 0, 1.0, appear=st, meshes_fn=lambda t, p=ped: [p]))
+            name = MD.resolve(it.get("model") or "") or "cube"
+            self.objs.append(Obj(name, (px, 0.2, 0), 0, sizes[i], it.get("action", "turn"), st + 0.1,
+                                 it.get("label", ""), it.get("color")))
+        self.base_elev = 12
+
+    def _build_big_number(self):
+        self._set_env(self.spec.get("env") or "studio")
+        model = MD.resolve(self.spec.get("model") or "") or "coins"
+        self.objs.append(Obj(model, (2.2 if self.aspect >= 1 else 0, 0, -0.5), -20, 1.3, "turn", 0.2))
+        self.big_text = (str(self.spec.get("number", self.spec.get("text", ""))), str(self.spec.get("label", "")))
+        self.fixed_target = True
+        self.target = np.array([0.6 if self.aspect >= 1 else 0, 1.1, 0], np.float32)
+        self.dist = 7.0 if self.aspect >= 1 else 9.0
+        self.cam_mode = "push" if self.cam_mode not in ("still", "orbit") else self.cam_mode
+
+    def _build_title(self):
+        self._set_env(self.spec.get("env") or "studio")
+        ms = self.spec.get("models") or self.spec.get("objects") or ["lightbulb", "star", "gear"]
+        names = [MD.resolve(m if isinstance(m, str) else m.get("model", "")) for m in ms][:4]
+        names = [n for n in names if n] or ["star"]
+        spots = [(-4.6, 1.8, -2.5), (4.6, 1.6, -2.5), (-3.6, 0, 0.0), (3.8, 0, 0.0)]
+        if self.aspect < 1:
+            spots = [(-1.4, 4.2, -2), (1.4, 4.4, -2), (-1.3, 0, 0.6), (1.4, 0, 0.6)]
+        for i, n in enumerate(names):
+            self.objs.append(Obj(n, spots[i], [25, -25, 20, -20][i], 0.8, "bob" if spots[i][1] > 0 else "turn",
+                                 0.15 + 0.25 * i, focus=False, shadow=spots[i][1] == 0))
+        self.big_text = (str(self.spec.get("text", "")), str(self.spec.get("subtitle", "")))
+        self.fixed_target = True
+        self.target = np.array([0, 1.3, 0], np.float32)
+        self.dist = 8.0 if self.aspect >= 1 else 9.0
+        self.cam_mode = "push"
+
+
+# ---------------------------------------------------------------- guessing a scene when the writer gave none
+KEYWORDS = [
+    (("moon landing", "apollo", "armstrong", "lunar"), {"env": "moon", "objects": [
+        {"model": "lander", "where": "center"}, {"model": "astronaut", "where": "left", "action": "walk"},
+        {"model": "flag", "where": "right"}]}),
+    (("mars",), {"env": "mars", "objects": [{"model": "rocket", "where": "left"}, {"model": "rock", "where": "right"}]}),
+    (("rocket", "launch", "nasa", "spacex"), {"env": "grass", "objects": [{"model": "rocket", "where": "center",
+                                                                           "action": "launch"}]}),
+    (("planet", "solar system", "orbit"), {"type": "solar_system"}),
+    (("galaxy", "black hole", "universe"), {"env": "space", "objects": [{"model": "black_hole", "where": "center"}]}),
+    (("dinosaur", "jurassic", "extinct"), {"env": "jungle", "objects": [{"model": "dinosaur", "where": "center",
+                                                                         "action": "walk"}]}),
+    (("ocean", "sea ", "whale", "marine"), {"env": "underwater", "objects": [{"model": "whale", "where": "center"},
+                                                                             {"model": "fish", "where": "left",
+                                                                              "count": 3}]}),
+    (("city", "urban", "traffic"), {"env": "city", "objects": [{"model": "car", "where": "front", "action": "drive"},
+                                                               {"model": "walker", "where": "left",
+                                                                "action": "walk"}]}),
+    (("farm", "crop", "agricultur"), {"env": "farm", "objects": [{"model": "worker", "where": "center"}]}),
+    (("forest", "tree"), {"env": "forest", "objects": [{"model": "tree", "where": "center"}]}),
+    (("money", "dollar", "price", "cost", "save", "invest"), {"env": "studio", "objects": [
+        {"model": "coins", "where": "center"}, {"model": "money_bag", "where": "right"}]}),
+    (("computer", "software", "internet", "digital", "data"), {"env": "office", "objects": [
+        {"model": "laptop", "where": "center"}, {"model": "server", "where": "right"}]}),
+    (("brain", "mind", "memory", "think"), {"env": "dark", "objects": [{"model": "brain", "where": "center",
+                                                                        "action": "turn"}]}),
+    (("virus", "bacteria", "infection", "disease"), {"env": "dark", "objects": [{"model": "virus", "where": "center",
+                                                                                 "action": "spin"}]}),
+    (("dna", "gene"), {"env": "dark", "objects": [{"model": "dna", "where": "center"}]}),
+    (("atom", "particle", "electron"), {"env": "dark", "objects": [{"model": "atom", "where": "center"}]}),
+    (("time", "year", "century", "history"), {"env": "history", "objects": [{"model": "hourglass", "where": "center"}]}),
+    (("idea", "invent", "discover"), {"env": "studio", "objects": [{"model": "lightbulb", "where": "center"},
+                                                                   {"model": "scientist", "where": "left"}]}),
+    (("weather", "rain", "storm", "climate"), {"env": "grass", "objects": [{"model": "lightning", "where": "center"}]}),
+    (("people", "population", "society"), {"env": "park", "objects": [{"model": "crowd", "where": "center"}]}),
+    (("energy", "electric", "power"), {"env": "grass", "objects": [{"model": "wind_turbine", "where": "left"},
+                                                                   {"model": "solar_panel", "where": "right"}]}),
+]
+
+
+def guess_scene(text, i=0):
+    t = " " + (text or "").lower() + " "
+    for keys, spec in KEYWORDS:
+        if any(k in t for k in keys):
+            return copy.deepcopy(spec)
+    picks = ["lightbulb", "question", "book", "globe", "gear", "star", "magnifier", "trophy"]
+    return {"env": ["studio", "grass", "city", "studio"][i % 4], "objects": [{"model": picks[i % len(picks)],
+                                                                             "where": "center", "action": "turn"},
+                                                                            {"model": "teacher", "where": "left"}]}

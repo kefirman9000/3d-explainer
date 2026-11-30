@@ -1,0 +1,86 @@
+{
+  "title": "The Moon Landing in 3D",
+  "format": "long",
+  "thumbnail_text": "WE WENT",
+  "description": "Test",
+  "tags": [
+    "moon",
+    "apollo"
+  ],
+  "slides": [
+    {
+      "section": "Intro",
+      "narration": "In July 1969, three astronauts sat on top of the most powerful rocket ever built.",
+      "caption": "July 1969",
+      "scene": {
+        "type": "world",
+        "env": "grass",
+        "camera": "low",
+        "objects": [
+          {
+            "model": "rocket",
+            "where": "center",
+            "action": "launch",
+            "size": 1.6
+          }
+        ]
+      }
+    },
+    {
+      "section": "Intro",
+      "narration": "Four days later, two of them stepped onto the Moon.",
+      "caption": "Four days to the Moon",
+      "scene": {
+        "type": "world",
+        "env": "moon",
+        "camera": "orbit",
+        "objects": [
+          {
+            "model": "lander",
+            "where": "center"
+          },
+          {
+            "model": "astronaut",
+            "where": "left",
+            "action": "walk",
+            "label": "Neil Armstrong"
+          },
+          {
+            "model": "flag",
+            "where": "right"
+          }
+        ]
+      }
+    },
+    {
+      "section": "The numbers",
+      "narration": "The Saturn Five rocket was one hundred and ten metres tall, compared with ninety three metres for the Statue of Liberty.",
+      "caption": "A giant rocket",
+      "scene": {
+        "type": "bar_chart",
+        "unit": "m",
+        "bars": [
+          {
+            "label": "Saturn V",
+            "value": 110
+          },
+          {
+            "label": "Statue of Liberty",
+            "value": 93
+          }
+        ]
+      }
+    },
+    {
+      "section": "The numbers",
+      "narration": "Launch was from Florida, in the United States.",
+      "caption": "Where it started",
+      "scene": {
+        "type": "globe",
+        "places": [
+          "Florida"
+        ]
+      }
+    }
+  ]
+}

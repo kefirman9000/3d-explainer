@@ -1,0 +1,95 @@
+# 3D Explainer
+
+A Windows app that makes informational videos and YouTube Shorts with **moving 3D scenes**, natural narration and real pictures. It's the 3D sibling of [Stick Explainer](https://github.com/kefirman9000/stick-explainer).
+
+**Topic, Wikipedia link, pasted article or your own script → Ollama writes the script and plans a 3D scene for every line → voices → animated 3D MP4 + subtitles + chapters + thumbnail + Shorts.**
+
+The 3D is drawn by code on your PC: there's no GPU, Blender or download needed, and nothing to license. Everything in the kit is original and safe for monetized videos.
+
+## Getting started
+
+1. Download the newest **3DExplainer-Windows-vX.zip** from [Releases](https://github.com/kefirman9000/3d-explainer/releases) and unzip it anywhere.
+2. Double-click **Start 3D Explainer.bat**. The first run installs Python, the app's parts and (if you say Y) Ollama. Later runs open straight away.
+3. Type a topic, press **▶ Make my video**, and come back to a finished video in the `output` folder.
+
+Later versions arrive through **Check for updates** in the app.
+
+## What it does
+
+- **Four ways to start:** a topic (or **💡 Suggest topics**), a Wikipedia link or any web page, a pasted article, or your own script read as written (blank lines or `## Section` start new sections).
+- **Three formats:**
+  - **Long video** (any length; it's planned as an outline, then written section by section)
+  - **Short** (vertical 1080×1920, under 60 seconds, a hook first, big word-by-word captions)
+  - **Long video + Shorts cut from it** (each Short is re-rendered vertically, not just cropped)
+- **Moving 3D scenes for every line.** The AI writer builds each scene from a kit:
+  - **28 environments:** grass meadow, park, forest, jungle, farm, city by day or night, the Moon (with Earth in the sky), Mars, desert, Egypt, beach, ocean, underwater, snow, mountains, volcanic land, outer space, room, classroom, lab, office, savanna, ancient history, blueprint, and studios.
+  - **150+ objects:**
+    - **People:** man, woman, child, walker, runner, scientist, teacher, doctor, worker, astronaut, crowd
+    - **Animals:** dog, cat, cow, horse, bird, fish, whale, elephant, penguin, dinosaur
+    - **Vehicles:** car, bus, truck, train, plane, helicopter, ship, bicycle, rocket, lunar lander, satellite
+    - **Buildings:** houses, skyscrapers, factory, castle, temple, pyramids, lighthouse, bridge, school, hospital
+    - **Nature:** trees, pines, palms, cacti, flowers, grass, rocks, mountains, volcano, clouds, rain, lightning, fire
+    - **Science:** atom, DNA, cell, virus, brain, lungs, heart, molecules, flask, microscope, telescope
+    - **Space:** Earth, Moon, Sun, Mars, Jupiter, a ringed planet, black hole, comet
+    - **Money and tech:** coins, cash, money bag, laptop, phone, chip, server, robot
+    - **Symbols:** check, cross, warning, question mark, trophy, target, gears, arrows, and many more
+  - **Motion everywhere:**
+    - **The camera** orbits, pushes in, pulls out, rises, pans, swoops in, or takes low and overhead shots.
+    - **Objects animate:** gears turn, people walk with swinging arms and legs, cars drive across, planes and birds fly by, rockets launch, flags wave, smoke rises, planets orbit.
+    - **Things pop in** one after another, and labels fade in with pointer lines.
+  - **Data and diagram scenes:**
+    - 3D bar charts that grow, and 3D pie charts
+    - a globe that turns to each country or city it highlights
+    - timelines the camera travels along
+    - layered cutaways (like Earth's layers) and pyramids
+    - step-by-step processes
+    - "1 in 4 people" crowds
+    - the solar system
+    - molecules
+    - size comparisons
+    - big-number and title cards
+- **Real pictures, like Stick Explainer**, from Wikimedia Commons, NASA, Openverse, the Smithsonian and the Met:
+  - **Only free for monetized videos:** public domain, CC0 or CC BY (and CC BY-SA if you allow it), with logos and pictures of children skipped.
+  - **Credits are written for you:** they go in the YouTube description, in `picture_licenses.txt`, and (optionally) in the picture's corner.
+  - **Where they come from:**
+    - the AI writer picks photo moments
+    - the topic's Wikipedia article provides its pictures
+    - with **Lots**, plain slides get matching photos too
+  - **How they're shown** (the *shown* option on the ★ Make tab):
+    - **Full screen** with a slow zoom
+    - **In the 3D scene**, on an easel next to the 3D objects
+    - **Mixed** (the default), which uses both
+- **Optional ComfyUI:** tick a slide (or let the writer flag one) and that slide uses a picture from your own ComfyUI text-to-image workflow. Use it for things the kit can't show, like a famous painting or an exact landmark.
+- **Voices** (the same line-up as Shelf Reader and Stick Explainer):
+  - **Free and on your PC:** Kokoro (natural English and more) and Piper (15+ languages)
+  - **Premium, with your own key:** OpenAI, ElevenLabs, Azure and Google
+  - **Optional Chatterbox voice cloning:** run `install_voice_clone.bat`
+  - **Extras:** narrator styles, speed, voice polish and ▶ previews
+- **Music:** built-in tracks, any file of yours, or **🎹 Studio Lab** for new original music made for each video. The music ducks under the voice.
+- **Output:**
+  - **Video:** MP4 at 720p, 1080p or 1440p, 24, 30 or 60 fps (NVIDIA NVENC when available), at -16 LUFS loudness
+  - **Subtitles:** an `.srt` file, or burned into the video
+  - **YouTube extras:** `youtube_description.txt` with chapters and credits, and a thumbnail
+- **Edit scenes:** change any slide's narration, headline, 3D scene or picture search, **👁 Preview** a frame, ask the AI for a new scene idea, or reorder slides. Re-renders only redo the slides you changed.
+
+## Speed
+
+Frames are drawn on all your CPU cores at once. On a typical 8-16 core PC, a 10-minute 1080p video takes a few minutes to animate. For quick tests, set **Quality: draft** and **Resolution: 720p** in Settings.
+
+## Tips
+
+- The **3D kit** tab lists every scene type, environment, object, position, action and camera move. You can type them into a slide's scene in **Edit scenes**.
+- Example scene:
+  ```json
+  {"type": "world", "env": "moon", "camera": "orbit", "objects": [
+    {"model": "lander", "where": "center"},
+    {"model": "astronaut", "where": "left", "action": "walk", "label": "Neil Armstrong"},
+    {"model": "flag", "where": "right"}]}
+  ```
+- Bigger Ollama models (for example `qwen2.5:14b`) plan richer scenes. Pick one under **Settings › Model**.
+- If something goes wrong, **Troubleshoot (shows errors).bat** opens the app with a console.
+
+## Licences
+
+- **Natural Earth** map data is public domain.
+- **Real pictures** are only ones whose licence allows monetized use. Each is credited, and `picture_licenses.txt` lists them all.

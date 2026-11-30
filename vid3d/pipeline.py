@@ -1,0 +1,766 @@
+"""Project -> finished video: voices, 3D frames (in parallel), music, subtitles, chapters, thumbnail, Shorts."""
+import concurrent.futures as cf
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import time
+import wave
+
+import numpy as np
+from PIL import Image
+
+from .ffmpeg_util import ffmpeg_exe, run_quiet, nvenc_available, CREATE_NO_WINDOW
+
+DEFAULTS = {
+    "ollama_url": "http://localhost:11434", "ollama_model": "",
+    "voice": "kokoro:af_heart", "voice_style": "documentary", "tts_speed": 1.0, "device": "auto", "cloud": {},
+    "openai_style": "", "clone_sample": "", "smart_reading": True, "emphasis": True, "smart_pacing": True,
+    "voice_polish": "clean", "pronunciations": {},
+    "resolution": "1080p", "fps": 30, "quality": "high", "theme": "Clean", "workers": 0, "encoder": "auto",
+    "lead_in": 0.35, "pause_after": 0.5, "fade": 0.3,
+    "music": "builtin:calm_pad", "music_volume": 0.10, "studiolab_path": "", "duck_music": True,
+    "sfx": "subtle", "burn_subtitles": False, "watermark": "",
+    "make_thumbnail": True, "make_shorts": True, "shorts_count": 3,
+    "pictures": "some",       # off | some (the writer's picks + the Wikipedia article's) | lots (plain slides too)
+    "picture_style": "mixed",  # mixed | framed (on an easel in the 3D scene) | full (whole screen, slow zoom)
+    "wiki_images": True, "photo_allow_sa": False, "photo_people": True, "credits_on_screen": True,
+    "src_nasa": True, "src_openverse": True, "src_smithsonian": True, "src_met": True, "si_api_key": "",
+    "comfy_mode": "off",      # off | flagged (slides marked needs_real_image) | all
+    "comfy_url": "http://127.0.0.1:8188", "comfy_workflow": "", "wan_workflow": "",
+    "audience": "curious adults", "tone": "friendly, clear, a little funny", "language": "English",
+    "minutes": 8, "short_seconds": 50,
+}
+RES = {"720p": (1280, 720), "1080p": (1920, 1080), "1440p": (2560, 1440)}
+SR = 48000
+
+
+class Cancelled(Exception):
+    pass
+
+
+def slugify(t, limit=60):
+    t = re.sub(r"[^\w\s-]", "", t or "video").strip()
+    t = re.sub(r"[\s]+", " ", t)
+    return (t[:limit].strip() or "video")
+
+
+def _h(*parts):
+    return hashlib.sha1(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def fmt_ts(sec, srt=False):
+    sec = max(0.0, sec)
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if srt:
+        return f"{int(h):02d}:{int(m):02d}:{int(s):02d},{int((s % 1) * 1000):03d}"
+    return f"{int(h)}:{int(m):02d}:{int(s):02d}" if h else f"{int(m)}:{int(s):02d}"
+
+
+def wav_read(path):
+    with wave.open(path, "rb") as w:
+        sr = w.getframerate()
+        a = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+        if w.getnchannels() > 1:
+            a = a.reshape(-1, w.getnchannels()).mean(axis=1)
+    return a, sr
+
+
+def wav_write(path, a, sr=SR):
+    a = np.clip(a, -1, 1)
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes((a * 32767).astype(np.int16).tobytes())
+
+
+def to48k(src, dst):
+    run_quiet([ffmpeg_exe(), "-y", "-hide_banner", "-i", src, "-ar", str(SR), "-ac", "1", "-c:a", "pcm_s16le", dst])
+    return dst
+
+
+def speech_span(a, sr):
+    """(start, end) seconds of the actual speech in a voice clip (silence trimmed)."""
+    if not len(a):
+        return 0.0, 0.0
+    win = max(1, sr // 50)
+    n = len(a) // win
+    if n < 2:
+        return 0.0, len(a) / sr
+    rms = np.sqrt((a[:n * win].reshape(n, win) ** 2).mean(axis=1))
+    on = np.nonzero(rms > max(1e-3, rms.max() * 0.05))[0]
+    if not len(on):
+        return 0.0, len(a) / sr
+    return on[0] * win / sr, (on[-1] + 1) * win / sr
+
+
+# ---------------------------------------------------------------- words on screen
+def word_times(text, start, end):
+    """Spread the words of a line over [start, end], longer words and pauses after punctuation take longer."""
+    words = text.split()
+    if not words:
+        return []
+    weights = []
+    for w in words:
+        k = 0.6 + len(re.sub(r"\W", "", w)) * 0.12
+        if re.search(r"[.!?]$", w):
+            k += 0.6
+        elif re.search(r"[,;:]$", w):
+            k += 0.3
+        weights.append(k)
+    tot = sum(weights)
+    out, t = [], start
+    for w, k in zip(words, weights):
+        d = (end - start) * k / tot
+        out.append((t, t + d, w))
+        t += d
+    return out
+
+
+def caption_groups(wt, max_words=3):
+    """Word timings -> short caption groups for Shorts."""
+    out, cur = [], []
+    for s, e, w in wt:
+        cur.append((s, e, w))
+        if len(cur) >= max_words or re.search(r"[.!?,;:]$", w):
+            out.append((cur[0][0], cur[-1][1], " ".join(x[2] for x in cur).strip(".,;:")))
+            cur = []
+    if cur:
+        out.append((cur[0][0], cur[-1][1], " ".join(x[2] for x in cur).strip(".,;:")))
+    for i in range(len(out) - 1):  # no gaps: each group stays until the next
+        out[i] = (out[i][0], out[i + 1][0], out[i][2])
+    return out
+
+
+def srt_chunks(text, start, end, max_words=9):
+    words = text.split()
+    if not words:
+        return []
+    groups, cur = [], []
+    for w in words:
+        cur.append(w)
+        if len(cur) >= max_words or (len(cur) >= 5 and re.search(r"[.!?,;:]$", w)):
+            groups.append(" ".join(cur))
+            cur = []
+    if cur:
+        groups.append(" ".join(cur))
+    tot = sum(len(g) for g in groups)
+    out, t = [], start
+    for g in groups:
+        d = (end - start) * len(g) / tot
+        out.append((t, t + d, g))
+        t += d
+    return out
+
+
+# ---------------------------------------------------------------- video encoding
+def venc_args(encoder, fps):
+    if encoder == "nvenc":
+        return ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "21", "-b:v", "0", "-pix_fmt", "yuv420p",
+                "-r", str(fps)]
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p", "-r", str(fps)]
+
+
+def _open_pipe(out, W, H, fps, encoder):
+    cmd = [ffmpeg_exe(), "-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+           "-s", f"{W}x{H}", "-r", str(fps), "-i", "-"] + venc_args(encoder, fps) + ["-an", out]
+    return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                            creationflags=CREATE_NO_WINDOW)
+
+
+def render_segment(job):
+    """Runs in a worker process: draws every frame of one slide and encodes it. Returns the mp4 path."""
+    from .frames import render_frame
+    from .scenes import Scene
+    from . import overlay
+    out, W, H, fps = job["out"], job["W"], job["H"], job["fps"]
+    if os.path.isfile(out) and os.path.getsize(out) > 1000:
+        return out
+    tmp = out + ".part.mp4"
+    n = max(1, int(round(job["dur"] * fps)))
+    dur = n / fps
+    words = job.get("words")
+    for encoder in ([job["encoder"], "x264"] if job["encoder"] != "x264" else ["x264"]):
+        p = _open_pipe(tmp, W, H, fps, encoder)
+        try:
+            if job.get("image"):
+                _kenburns(p, job, n, W, H, fps, words)
+            else:
+                sc = Scene(job["spec"], dur, W / H, job.get("seed", 0))
+                for i in range(n):
+                    t = i / fps
+                    img = render_frame(sc, t, W, H, job["slide"], job["theme"], job["ss"], words, job.get("watermark", ""),
+                                       True, job.get("fade_in", 0), job.get("fade_out", 0))
+                    p.stdin.write(img.tobytes())
+            p.stdin.close()
+            err = p.stderr.read().decode("utf-8", "replace")
+            if p.wait() != 0:
+                raise RuntimeError(err[-600:])
+            os.replace(tmp, out)
+            return out
+        except (BrokenPipeError, OSError, RuntimeError) as e:
+            try:
+                p.kill()
+            except Exception:
+                pass
+            if encoder == "x264":
+                raise RuntimeError(f"Encoding slide failed: {e}")
+    return out
+
+
+def _kenburns(p, job, n, W, H, fps, words):
+    """A still picture (from ComfyUI) with a slow push-in, the caption and fades."""
+    from . import overlay
+    src = Image.open(job["image"]).convert("RGB")
+    sw, sh = src.size
+    scale = max(W / sw, H / sh) * 1.15
+    big = src.resize((int(sw * scale), int(sh * scale)), Image.LANCZOS)
+    bw, bh = big.size
+    slide = job["slide"]
+    for i in range(n):
+        t = i / fps
+        k = i / max(1, n - 1)
+        z = 1.0 + 0.12 * k
+        cw = W * 1.0 / z * (bw / (W * 1.15)) if bw / W < bh / H else bw / 1.15 / z
+        ch = cw * H / W
+        if ch > bh:
+            ch = bh / z
+            cw = ch * W / H
+        x0 = (bw - cw) / 2 + (bw - cw) * 0.2 * (k - 0.5)
+        y0 = (bh - ch) / 2
+        img = big.crop((int(x0), int(y0), int(x0 + cw), int(y0 + ch))).resize((W, H), Image.BILINEAR)
+        img = overlay.draw_caption(img, slide.get("caption", ""), t, job["theme"], "", H > W)
+        if words:
+            img = overlay.draw_words(img, words, t)
+        if job.get("credit"):
+            img = overlay.draw_credit(img, job["credit"])
+        if job.get("watermark"):
+            img = overlay.draw_watermark(img, job["watermark"])
+        fi, fo = job.get("fade_in", 0), job.get("fade_out", 0)
+        kk = 1.0
+        if fi and t < fi:
+            kk = t / fi
+        if fo and t > n / fps - fo:
+            kk = min(kk, (n / fps - t) / fo)
+        if kk < 1:
+            img = overlay.fade(img, kk)
+        p.stdin.write(img.tobytes())
+
+
+def run_parallel(jobs, workers, check=None, on_done=None):
+    if workers <= 1 or len(jobs) == 1:
+        for j in jobs:
+            if check:
+                check()
+            render_segment(j)
+            if on_done:
+                on_done(j)
+        return
+    with cf.ProcessPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(render_segment, j): j for j in jobs}
+        try:
+            for f in cf.as_completed(futs):
+                f.result()
+                if on_done:
+                    on_done(futs[f])
+                if check:
+                    check()
+        except BaseException:
+            for f in futs:
+                f.cancel()
+            ex.shutdown(wait=False, cancel_futures=True)
+            raise
+
+
+def concat_videos(paths, out):
+    lst = out + ".txt"
+    with open(lst, "w", encoding="utf-8") as f:
+        for p in paths:
+            f.write("file '" + os.path.abspath(p).replace("\\", "/").replace("'", "'\\''") + "'\n")
+    run_quiet([ffmpeg_exe(), "-y", "-hide_banner", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", out])
+    os.remove(lst)
+    return out
+
+
+# ---------------------------------------------------------------- audio
+def music_track(project, s, total, out_dir, log=print, check=None):
+    """(wav path or None, credit line)."""
+    m = s.get("music") or ""
+    if not m or m == "none":
+        return None, ""
+    if m.startswith("studiolab:"):
+        from . import studiolab
+        folder = studiolab.find(s.get("studiolab_path", ""))
+        if folder:
+            try:
+                log("Making original music with Studio Lab…")
+                return studiolab.music_for_video(folder, m.split(":", 1)[1], total, out_dir, project.get("title", ""),
+                                                 log, check)
+            except Exception as e:
+                log(f"  Studio Lab music failed ({str(e)[:120]}); using the built-in music")
+        else:
+            log("  Studio Lab wasn't found; using the built-in music")
+        m = "builtin:calm_pad"
+    if m.startswith("builtin:"):
+        from . import sfx
+        p = os.path.join(out_dir, f"music_{m.split(':')[1]}.wav")
+        sfx.make_music(m.split(":", 1)[1], total + 2, p)
+        return p, ""
+    if os.path.isfile(m):
+        return m, ""
+    return None, ""
+
+
+def mix_audio(voice_wav, music, out_m4a, total, s):
+    """Narration + music (ducked under the voice), loudness -16 LUFS, AAC."""
+    ff = [ffmpeg_exe(), "-y", "-hide_banner", "-i", voice_wav]
+    vol = float(s.get("music_volume", 0.1))
+    if music:
+        ff += ["-stream_loop", "-1", "-i", music]
+        if s.get("duck_music", True):
+            fc = (f"[1:a]volume={vol * 2.2:.3f},atrim=0:{total:.3f},afade=t=out:st={max(0, total - 3):.2f}:d=3[m];"
+                  f"[0:a]asplit=2[v][sc];[m][sc]sidechaincompress=threshold=0.03:ratio=6:attack=20:release=400[md];"
+                  f"[v][md]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11[a]")
+        else:
+            fc = (f"[1:a]volume={vol:.3f},atrim=0:{total:.3f},afade=t=out:st={max(0, total - 3):.2f}:d=3[m];"
+                  f"[0:a][m]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11[a]")
+        ff += ["-filter_complex", fc, "-map", "[a]"]
+    else:
+        ff += ["-af", "loudnorm=I=-16:TP=-1.5:LRA=11"]
+    ff += ["-ar", str(SR), "-c:a", "aac", "-b:a", "192k", out_m4a]
+    run_quiet(ff)
+    return out_m4a
+
+
+def mux(video, audio, out, srt=None, burn=False):
+    cmd = [ffmpeg_exe(), "-y", "-hide_banner", "-i", video, "-i", audio]
+    if srt and burn:
+        esc = os.path.abspath(srt).replace("\\", "/").replace(":", "\\:")
+        cmd += ["-vf", f"subtitles='{esc}':force_style='FontName=Segoe UI,FontSize=20,Outline=2'", "-c:v", "libx264",
+                "-preset", "veryfast", "-crf", "19"]
+    else:
+        cmd += ["-c:v", "copy"]
+    cmd += ["-c:a", "copy", "-map", "0:v:0", "-map", "1:a:0", "-shortest", "-movflags", "+faststart", out]
+    run_quiet(cmd)
+    return out
+
+
+# ---------------------------------------------------------------- the whole job
+def settings_with_defaults(settings):
+    s = dict(DEFAULTS)
+    s.update({k: v for k, v in (settings or {}).items() if v is not None})
+    return s
+
+
+def render_project(project, settings, out_dir, log=print, progress=None, cancel=None, preview_only=False):
+    s = settings_with_defaults(settings)
+    t0 = time.time()
+
+    def check():
+        if cancel and cancel():
+            raise Cancelled()
+
+    def prog(x):
+        if progress:
+            progress(max(0.0, min(1.0, x)))
+
+    os.makedirs(out_dir, exist_ok=True)
+    cache = os.path.join(out_dir, "cache")
+    os.makedirs(cache, exist_ok=True)
+    slides = [sl for sl in project.get("slides", []) if (sl.get("narration") or "").strip()]
+    if not slides:
+        raise RuntimeError("The project has no slides with narration.")
+    short = project.get("format") == "short"
+    W, H = RES.get(s["resolution"], RES["1080p"])
+    if short:
+        W, H = H, W
+    fps = int(s.get("fps", 30))
+    ss = {"draft": 1, "good": 1.5, "high": 2}.get(s.get("quality", "high"), 2)
+    enc = s.get("encoder", "auto")
+    if enc == "auto":
+        enc = "nvenc" if nvenc_available() else "x264"
+    log(f"Video: {W}×{H} at {fps} fps, {'NVIDIA' if enc == 'nvenc' else 'CPU'} encoder")
+
+    # ---- voices
+    from . import tts, voicefx
+    log("Recording the narration…")
+    engine = None
+    voices = []
+    table = s.get("pronunciations") or {}
+    for i, sl in enumerate(slides):
+        check()
+        text = tts.apply_pronunciations(sl["narration"], table) if table else sl["narration"]
+        key = _h(text, s["voice"], s["voice_style"], s["tts_speed"], s.get("smart_reading"), s.get("voice_polish"),
+                 s.get("emphasis"), s.get("smart_pacing"))
+        final = os.path.join(cache, f"voice_{key}.wav")
+        if not os.path.isfile(final):
+            if engine is None:
+                engine = tts.make_tts(s, log)
+            raw = os.path.join(cache, f"raw_{key}.wav")
+            engine.synth(text, raw)
+            pol = os.path.join(cache, f"pol_{key}.wav")
+            voicefx.polish(raw, pol, s.get("voice_polish", "clean"))
+            to48k(pol, final)
+            for p in (raw, pol):
+                if os.path.isfile(p):
+                    os.remove(p)
+        voices.append(final)
+        prog(0.15 * (i + 1) / len(slides))
+    log(f"  {len(voices)} voice clips ready")
+
+    # ---- timing
+    lead, pause = float(s["lead_in"]), float(s["pause_after"])
+    starts, durs, spans, audio = [], [], [], []
+    t = 0.0
+    for i, (sl, v) in enumerate(zip(slides, voices)):
+        a, sr = wav_read(v)
+        sp0, sp1 = speech_span(a, sr)
+        n = int(math.ceil((lead + len(a) / sr + pause) * fps))
+        dur = n / fps
+        buf = np.zeros(int(round(dur * SR)), np.float32)
+        off = int(lead * SR)
+        buf[off:off + len(a)] = a[: len(buf) - off]
+        audio.append(buf)
+        starts.append(t)
+        durs.append(dur)
+        spans.append((lead + sp0, lead + sp1))
+        t += dur
+    total = t
+    log(f"  length {fmt_ts(total)} ({len(slides)} slides)")
+
+    # sound effects: a soft whoosh on every new section
+    voice_all = np.concatenate(audio)
+    if s.get("sfx", "subtle") != "off" and not short:
+        from . import sfx
+        wh = sfx.whoosh(SR, 0.5) * 0.16
+        for i, sl in enumerate(slides):
+            if i and sl.get("_first_in_section", sl.get("section") != slides[i - 1].get("section")):
+                p = int(starts[i] * SR)
+                voice_all[p:p + len(wh)] += wh[: max(0, len(voice_all) - p)]
+    voice_wav = os.path.join(cache, "narration.wav")
+    wav_write(voice_wav, voice_all)
+
+    # ---- ComfyUI pictures for slides the kit can't show
+    images = {}
+    if s.get("comfy_mode", "off") != "off" and s.get("comfy_workflow"):
+        from .comfy import ComfyClient, scene_to_prompt
+        cc = ComfyClient(s["comfy_url"], s["comfy_workflow"])
+        try:
+            cc.ping()
+            for i, sl in enumerate(slides):
+                if s["comfy_mode"] == "all" or sl.get("visual") == "comfy":
+                    check()
+                    p = os.path.join(cache, f"comfy_{_h(scene_to_prompt(sl), W, H)}.png")
+                    if not os.path.isfile(p):
+                        log(f"  ComfyUI picture for slide {i + 1}…")
+                        cc.generate(scene_to_prompt(sl), seed=int(_h(sl["narration"])[:7], 16), cancel=cancel).save(p)
+                    images[i] = p
+        except Cancelled:
+            raise
+        except Exception as e:
+            log(f"  ComfyUI isn't available ({str(e)[:140]}); those slides use the 3D kit instead")
+
+    # ---- real pictures (free for monetized videos)
+    credits = []
+    if s.get("pictures", "some") != "off":
+        try:
+            add_pictures(project, slides, s, out_dir, credits, log, check)
+        except Cancelled:
+            raise
+        except Exception as e:
+            log(f"  pictures skipped: {str(e)[:160]}")
+        if credits:
+            with open(os.path.join(out_dir, "picture_licenses.txt"), "w", encoding="utf-8") as f:
+                f.write(picture_license_text(credits, s))
+
+    # ---- frames
+    theme = s.get("theme", "Clean")
+    jobs = []
+    n_photo = 0
+    for i, sl in enumerate(slides):
+        sub = {k: sl.get(k) for k in ("caption", "section", "_first_in_section")}
+        words = None
+        if short:
+            st, en = spans[i]
+            words = caption_groups(word_times(sl["narration"], st, en))
+        spec = sl.get("scene") or {}
+        image, credit = images.get(i), ""
+        ph = sl.get("photo") or {}
+        if ph.get("_path") and os.path.isfile(ph["_path"]) and not image and s.get("pictures", "some") != "off":
+            spec, image, credit = photo_layout(spec, ph, s, n_photo)
+            n_photo += 1
+        key = _h(spec, sub, durs[i], W, H, fps, ss, theme, words, s.get("watermark"), image, credit, i == 0,
+                 i == len(slides) - 1, enc, "v1")
+        jobs.append({"spec": spec, "slide": sub, "dur": durs[i], "W": W, "H": H, "fps": fps, "ss": ss, "theme": theme,
+                     "out": os.path.join(cache, f"seg_{key}.mp4"), "encoder": enc, "seed": i, "words": words,
+                     "watermark": s.get("watermark", ""), "image": image, "credit": credit,
+                     "fade_in": s["fade"] if i == 0 else 0, "fade_out": s["fade"] if i == len(slides) - 1 else 0})
+    todo = [j for j in jobs if not (os.path.isfile(j["out"]) and os.path.getsize(j["out"]) > 1000)]
+    workers = int(s.get("workers") or 0) or max(1, min(8 if enc == "nvenc" else 12, (os.cpu_count() or 2) - 1))
+    log(f"Animating {len(todo)} of {len(jobs)} slides in 3D ({workers} at a time)…")
+    done = [0]
+    t1 = time.time()
+
+    def on_done(j):
+        done[0] += 1
+        el = time.time() - t1
+        left = el / done[0] * (len(todo) - done[0])
+        log(f"  slide {jobs.index(j) + 1} done ({done[0]}/{len(todo)}, about {fmt_ts(left)} left)")
+        prog(0.15 + 0.75 * done[0] / max(1, len(todo)))
+    run_parallel(todo, workers, check, on_done)
+    check()
+
+    # ---- assemble
+    title = project.get("title") or "video"
+    base = slugify(title)
+    log("Putting it all together…")
+    vid_only = os.path.join(cache, "video_only.mp4")
+    concat_videos([j["out"] for j in jobs], vid_only)
+    music, credit = music_track(project, s, total, cache, log, check)
+    mixed = os.path.join(cache, "audio.m4a")
+    mix_audio(voice_wav, music, mixed, total, s)
+
+    srt = os.path.join(out_dir, base + ".srt")
+    n = 1
+    with open(srt, "w", encoding="utf-8") as f:
+        for i, sl in enumerate(slides):
+            st, en = spans[i]
+            for a, b, txt in srt_chunks(sl["narration"], starts[i] + st, starts[i] + en):
+                f.write(f"{n}\n{fmt_ts(a, True)} --> {fmt_ts(b, True)}\n{txt}\n\n")
+                n += 1
+    out = os.path.join(out_dir, base + ".mp4")
+    mux(vid_only, mixed, out, srt, bool(s.get("burn_subtitles")) and not short)
+    prog(0.93)
+
+    # chapters + description
+    chapters, last = [], None
+    for i, sl in enumerate(slides):
+        sec = sl.get("section") or ""
+        if sec and sec != last:
+            if not chapters or starts[i] - _ts_sec(chapters[-1][0]) >= 10:
+                chapters.append((fmt_ts(starts[i] if chapters else 0), sec))
+            last = sec
+    from .script import youtube_description
+    desc_path = os.path.join(out_dir, "youtube_description.txt")
+    with open(desc_path, "w", encoding="utf-8") as f:
+        f.write(project.get("title", "") + "\n\n" + youtube_description(project, None if short else chapters, credit))
+        if credits:
+            f.write("\nPictures:\n" + "\n".join(c.split(": ", 1)[-1] for c in credits) + "\n")
+    result = {"video": out, "srt": srt, "description": desc_path, "length": total, "shorts": []}
+
+    if s.get("make_thumbnail", True):
+        try:
+            result["thumbnail"] = make_thumbnail(project, slides, os.path.join(out_dir, base + "_thumbnail.png"),
+                                                 theme, vertical=short)
+        except Exception as e:
+            log(f"  thumbnail skipped: {e}")
+    if s.get("make_shorts") and not short and int(s.get("shorts_count", 0)) > 0:
+        try:
+            result["shorts"] = make_shorts(project, slides, voices, durs, spans, s, out_dir, cache, enc, fps, ss,
+                                           theme, music, log, check, workers)
+        except Cancelled:
+            raise
+        except Exception as e:
+            log(f"  Shorts skipped: {str(e)[:200]}")
+    with open(os.path.join(out_dir, "project.json"), "w", encoding="utf-8") as f:
+        json.dump(project, f, indent=2, ensure_ascii=False)
+    prog(1.0)
+    log(f"Done in {fmt_ts(time.time() - t0)}: {out}")
+    return result
+
+
+def photo_layout(spec, ph, s, k=0):
+    """(scene spec, full-screen image or None, on-screen credit) for a slide with a real picture."""
+    style = s.get("picture_style", "mixed")
+    credit = ph.get("_credit", "") if s.get("credits_on_screen", True) else ""
+    kind = (spec or {}).get("type", "world")
+    framed_ok = kind in ("world", "compare", "title") and len((spec or {}).get("objects") or []) <= 3
+    if style == "full" or not framed_ok or (style == "mixed" and k % 2 == 1):
+        return spec, ph["_path"], credit
+    try:
+        with Image.open(ph["_path"]) as im:
+            aspect = im.width / im.height
+    except Exception:
+        return spec, None, ""
+    spec = dict(spec or {}, _photo={"path": ph["_path"], "aspect": aspect, "credit": credit,
+                                   "caption": ph.get("_caption", "")})
+    return spec, None, ""
+
+
+def add_pictures(project, slides, s, out_dir, credits, log=print, check=None):
+    """Real pictures from Wikimedia Commons, NASA, Openverse, the Smithsonian and the Met — only ones that are free
+    for monetized videos. The writer's photo searches first, then the Wikipedia article's pictures, then (lots)
+    plain slides. Never two pictures in a row (except the writer's own picks)."""
+    from . import commons, imagesources
+    commons.ALLOW_SA = imagesources.ALLOW_SA = bool(s.get("photo_allow_sa", False))
+    commons.ALLOW_PEOPLE = imagesources.ALLOW_PEOPLE = bool(s.get("photo_people", True))
+    imagesources.ENABLED.update({k: bool(s.get("src_" + k, True)) for k in imagesources.ENABLED})
+    imagesources.SI_KEY = s.get("si_api_key", "")
+    folder = os.path.join(out_dir, "photos")
+    topic = project.get("topic") or project.get("title", "")
+    log("Finding real pictures (free for monetized videos)…")
+
+    def put(sl, q, path, credit, page, cap):
+        sl["photo"] = {"query": q, "_path": path, "_credit": credit or "", "_page": page or "",
+                       "_caption": cap or ""}
+        credits.append(f"{q}: {credit or ''} {page or ''}".strip())
+
+    n = 0
+    for sl in slides:
+        ph = sl.get("photo") or {}
+        if ph.get("_path") and os.path.isfile(ph["_path"]):
+            credits.append(f"{ph.get('query', '')}: {ph.get('_credit', '')} {ph.get('_page', '')}".strip())
+            continue
+        q = (sl.get("photo_query") or "").strip()
+        if not q or (sl.get("scene") or {}).get("type") in ("bar_chart", "pie_chart"):
+            continue
+        if check:
+            check()
+        path, credit, page = commons.fetch_photo(q, folder, lambda m: None, topic=topic)
+        if path:
+            put(sl, q, path, credit, page, commons.LAST_CAPTION.get(q, ""))
+            n += 1
+    if s.get("wiki_images", True):
+        lang = {"Spanish": "es", "French": "fr", "Italian": "it", "Portuguese": "pt", "German": "de", "Dutch": "nl",
+                "Polish": "pl", "Russian": "ru", "Turkish": "tr", "Chinese": "zh", "Hindi": "hi"}.get(
+            project.get("language") or "", "en")
+        src = (project.get("source") or {}).get("url") or ""
+        try:
+            title, lang = commons.find_article(src or topic, lang)
+            imgs = commons.article_images(title, lang) if title else []
+            for i, img in commons.assign(slides, imgs, max_share=3):
+                path = commons.download(img, folder)
+                if path:
+                    put(slides[i], img["file"], path, img["credit"], img["page"], img.get("caption", ""))
+                    n += 1
+        except Exception as e:
+            log(f"  Wikipedia pictures skipped ({e.__class__.__name__})")
+    if s.get("pictures") == "lots":
+        def has(i):
+            return 0 <= i < len(slides) and (slides[i].get("photo") or {}).get("_path")
+        for i, sl in enumerate(slides):
+            if commons.slide_busy(sl) or has(i - 1) or has(i + 1):
+                continue
+            q = commons.search_query(sl, topic)
+            if not q:
+                continue
+            if check:
+                check()
+            path, credit, page = commons.fetch_photo(q, folder, lambda m: None, topic=topic)
+            if path:
+                put(sl, q, path, credit, page, commons.LAST_CAPTION.get(q, ""))
+                n += 1
+    log(f"  {n} new picture(s); {len(credits)} in the video")
+    return n
+
+
+def picture_license_text(credits, s):
+    lic = "public domain, CC0, CC BY or CC BY-SA" if s.get("photo_allow_sa") else "public domain, CC0 or CC BY"
+    head = ("Pictures in this video. Every one is free for any use including monetized videos (" + lic + ");\n"
+            "the credit lines are also in the YouTube description.\n\n"
+            "Sources: Wikimedia Commons (license read from each file; trademarks/insignia skipped), NASA Image\n"
+            "Library (NASA logos and anything crediting others skipped), Openverse (CC0 / PD / CC BY with commercial\n"
+            "use), Smithsonian Open Access (CC0 only), The Met Open Access (CC0). Pictures of children are never used.\n"
+            "People shown are for information only: don't use them in thumbnails or ads, or suggest they endorse you.\n\n")
+    return head + "\n".join(credits) + "\n"
+
+
+def _ts_sec(ts):
+    parts = [int(x) for x in ts.split(":")]
+    sec = 0
+    for p in parts:
+        sec = sec * 60 + p
+    return sec
+
+
+def make_thumbnail(project, slides, path, theme="Clean", vertical=False):
+    from .frames import render_frame
+    from .scenes import Scene
+    from . import overlay
+    W, H = (1280, 720) if not vertical else (1080, 1920)
+    def score(sl):
+        sc = sl.get("scene") or {}
+        kind = sc.get("type", "world")
+        if kind == "world":
+            objs = sc.get("objects") or []
+            return 2 + min(3, len(objs)) - sum(1 for o in objs if isinstance(o, dict) and o.get("action") in
+                                               ("launch", "fly", "drive"))
+        return {"globe": 3, "solar_system": 3, "layers": 2}.get(kind, 0)
+    pick = max(slides, key=score)
+    spec = json.loads(json.dumps(pick.get("scene") or {}))
+    for o in spec.get("objects") or []:
+        if isinstance(o, dict):
+            o.pop("label", None)
+    sc = Scene(spec, 6.0, W / H, 3)
+    img = render_frame(sc, 3.0, W, H, None, theme, 2, None, "", False)
+    text = project.get("thumbnail_text") or project.get("title", "")
+    img = overlay.draw_big_text(img, (text.upper(), ""), 5.0, "Bold" if theme == "Clean" else theme, vertical)
+    img.save(path)
+    return path
+
+
+def pick_short_ranges(slides, durs, count=3, max_len=58.0, min_len=15.0):
+    """Runs of consecutive slides inside one section, 15-58 s, starting at a section start (a natural hook)."""
+    out = []
+    i = 0
+    n = len(slides)
+    starts = [i for i in range(n) if i == 0 or slides[i].get("section") != slides[i - 1].get("section")]
+    for st in starts[1:] + starts[:1]:
+        tot, j = 0.0, st
+        while j < n and slides[j].get("section") == slides[st].get("section") and tot + durs[j] <= max_len:
+            tot += durs[j]
+            j += 1
+        if j > st and tot >= min_len:
+            out.append((st, j))
+        if len(out) >= count:
+            break
+    return out
+
+
+def make_shorts(project, slides, voices, durs, spans, s, out_dir, cache, enc, fps, ss, theme, music, log, check,
+                workers):
+    ranges = pick_short_ranges(slides, durs, int(s.get("shorts_count", 3)))
+    if not ranges:
+        return []
+    W, H = 1080, 1920
+    folder = os.path.join(out_dir, "shorts")
+    os.makedirs(folder, exist_ok=True)
+    log(f"Making {len(ranges)} vertical Shorts…")
+    outs = []
+    for k, (a, b) in enumerate(ranges):
+        check()
+        jobs, audio = [], []
+        for i in range(a, b):
+            sl = slides[i]
+            st, en = spans[i]
+            words = caption_groups(word_times(sl["narration"], st, en))
+            sub = {"caption": sl.get("caption", ""), "section": "", "_first_in_section": False}
+            key = _h(sl.get("scene"), sub, durs[i], W, H, fps, ss, theme, words, "short", enc, "v1")
+            jobs.append({"spec": sl.get("scene") or {}, "slide": sub, "dur": durs[i], "W": W, "H": H, "fps": fps,
+                         "ss": ss, "theme": theme, "out": os.path.join(cache, f"sseg_{key}.mp4"), "encoder": enc,
+                         "seed": i, "words": words, "watermark": s.get("watermark", ""),
+                         "fade_in": 0, "fade_out": 0.25 if i == b - 1 else 0})
+            aa, _ = wav_read(voices[i])
+            buf = np.zeros(int(round(durs[i] * SR)), np.float32)
+            off = int(float(s["lead_in"]) * SR)
+            buf[off:off + len(aa)] = aa[: len(buf) - off]
+            audio.append(buf)
+        run_parallel([j for j in jobs if not os.path.isfile(j["out"])], workers, check)
+        vid = os.path.join(cache, f"short_{k}_video.mp4")
+        concat_videos([j["out"] for j in jobs], vid)
+        vw = os.path.join(cache, f"short_{k}_voice.wav")
+        wav_write(vw, np.concatenate(audio))
+        total = sum(durs[a:b])
+        am = os.path.join(cache, f"short_{k}.m4a")
+        mix_audio(vw, music, am, total, dict(s, music_volume=float(s.get("music_volume", 0.1)) * 0.8))
+        name = slugify(slides[a].get("caption") or slides[a].get("section") or f"short {k + 1}", 40)
+        out = os.path.join(folder, f"short_{k + 1:02d}_{name}.mp4")
+        mux(vid, am, out)
+        outs.append(out)
+        log(f"  Short {k + 1}: {fmt_ts(total)}  {os.path.basename(out)}")
+    return outs
