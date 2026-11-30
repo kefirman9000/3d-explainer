@@ -179,6 +179,9 @@ class App(tk.Tk):
         self.v["tts_speed"] = dv(value=float(s.get("tts_speed", 1.0)))
         self.v["sfx"] = sv(value=s.get("sfx", "subtle"))
         self.pics = sv(value={"off": "Off", "some": "Some", "lots": "Lots"}.get(s.get("pictures"), "Some"))
+        from vid3d.flat.convert import STYLES
+        self.scene_style = sv(value=STYLES.get(s.get("scene_style", "3d"), STYLES["3d"]))
+        self.flat_theme = sv(value=s.get("flat_theme", "Paper"))
         self.pic_style = sv(value=PIC_STYLES.get(s.get("picture_style"), PIC_STYLES["mixed"]))
         self.fmt = sv(value=s.get("format_choice", FORMATS[0]))
         self.length = sv(value=s.get("length_choice", "8 minutes"))
@@ -354,6 +357,18 @@ class App(tk.Tk):
                      values=list(PIC_STYLES.values())).pack(side="left", padx=6)
         ttk.Checkbutton(o2, text="Approve pictures first (keep, swap or remove each)",
                         variable=self.v["review_pictures"]).pack(side="left", padx=(12, 0))
+        o4 = ttk.Frame(f)
+        o4.pack(fill="x", pady=(10, 0))
+        from vid3d.flat.convert import STYLES
+        from vid3d.flat.player import THEMES_2D
+        ttk.Label(o4, text="Scenes", font=big).pack(side="left", padx=(0, 8))
+        ttk.Combobox(o4, textvariable=self.scene_style, state="readonly", width=40, font=big,
+                     values=list(STYLES.values())).pack(side="left")
+        ttk.Label(o4, text="2D look", font=big).pack(side="left", padx=(24, 8))
+        ttk.Combobox(o4, textvariable=self.flat_theme, state="readonly", width=12, font=big,
+                     values=THEMES_2D).pack(side="left")
+        ttk.Label(o4, text="  Mixed: diagrams and maps go on a screen in 3D (up to 1 slide in 3)",
+                  foreground=theme.MUTED).pack(side="left")
         o3 = ttk.Frame(f)
         o3.pack(fill="x", pady=(10, 0))
         ttk.Label(o3, text="Music", font=big).pack(side="left", padx=(0, 8))
@@ -370,6 +385,7 @@ class App(tk.Tk):
         b = ttk.Frame(f)
         b.pack(fill="x", pady=10)
         ttk.Button(b, text="🎬  Make my video", style="Huge.TButton", command=self.make_all).pack(side="left")
+        ttk.Button(b, text="⚡ Quick 2D draft", command=self.quick_draft).pack(side="left", padx=(12, 0))
         ttk.Button(b, text="＋ Add to queue", command=self.easy_queue).pack(side="left", padx=(12, 0))
         ttk.Button(b, text="Stop", style="Danger.TButton", command=self.stop).pack(side="left", padx=12)
         ttk.Button(b, text="📂  Open my video", command=self.open_video).pack(side="left", padx=(10, 0))
@@ -618,6 +634,10 @@ class App(tk.Tk):
             side="left", padx=6)
         self.real_img = tk.BooleanVar(value=False)
         ttk.Checkbutton(pr, text="ComfyUI picture for this slide", variable=self.real_img).pack(side="right")
+        self.slide_look = tk.StringVar(value="Auto")
+        ttk.Combobox(pr, textvariable=self.slide_look, values=["Auto", "3D", "2D"], state="readonly",
+                     width=6).pack(side="right", padx=(4, 12))
+        ttk.Label(pr, text="Look").pack(side="right")
         b = ttk.Frame(ed)
         b.pack(fill="x", pady=6)
         ttk.Button(b, text="✓ Apply", style="Accent.TButton", command=self.apply_slide).pack(side="left")
@@ -947,6 +967,9 @@ class App(tk.Tk):
                         table[a.strip()] = b.strip()
             s["pronunciations"] = table
         s["pictures"] = self.pics.get().lower()
+        from vid3d.flat.convert import STYLES
+        s["scene_style"] = next((k for k, v in STYLES.items() if v == self.scene_style.get()), "3d")
+        s["flat_theme"] = self.flat_theme.get() or "Paper"
         s["picture_style"] = next((k for k, v in PIC_STYLES.items() if v == self.pic_style.get()), "mixed")
         s["format_choice"] = self.fmt.get()
         s["length_choice"] = self.length.get()
@@ -1141,6 +1164,23 @@ class App(tk.Tk):
             return self._render(p, voice)
         self.run_bg("Making your video", job, self._render_done)
 
+    def quick_draft(self):
+        """The whole video drawn in 2D at 720p: check the timing, voice and pictures in a fraction of the time.
+        Uses the open project (or writes the script first, like Make my video)."""
+        voice = self._easy_voice_id() if self.easy_voice.get() in self.EASY_VOICES else None
+        if self.project and self.project.get("slides"):
+            self.apply_slide(quiet=True)
+            p = copy.deepcopy(self.project)
+            self.run_bg("Making a quick 2D draft", lambda: self._render(p, voice, draft=True), self._render_done)
+            return
+
+        def job():
+            p = self._write()
+            self.q.put(("call", lambda: self.set_project(p)))
+            self._save_project_file(p)
+            return self._render(p, voice, draft=True)
+        self.run_bg("Making a quick 2D draft", job, self._render_done)
+
     def render(self):
         if not self.project:
             messagebox.showinfo("3D Explainer", "Write a script first (or open a project).")
@@ -1150,11 +1190,14 @@ class App(tk.Tk):
         voice = self._easy_voice_id() if self.easy_voice.get() in self.EASY_VOICES else None
         self.run_bg("Rendering", lambda: self._render(p, voice), self._render_done)
 
-    def _render(self, p, voice=None):
+    def _render(self, p, voice=None, draft=False):
         from vid3d.pipeline import render_project, slugify
         from vid3d.script import finish
         finish(p["slides"])
         s = dict(self.s)
+        if draft:
+            s.update(scene_style="2d", resolution="720p", quality="draft", make_thumbnail=False,
+                     motion_blur=False, depth_of_field=False, review_pictures=False)
         if voice:
             s["voice"] = voice
         fmt = self.fmt.get()
@@ -1162,7 +1205,9 @@ class App(tk.Tk):
             s["make_shorts"] = False
         elif fmt == "Long video + Shorts":
             s["make_shorts"] = True
-        out = os.path.join(OUTPUT, slugify(p.get("title", "video")))
+        if draft:
+            s["make_shorts"] = False
+        out = os.path.join(OUTPUT, slugify(p.get("title", "video")) + ("_draft" if draft else ""))
         return render_project(p, s, out, self.log, self._prog, self._cancel,
                               review_pictures=self._review_pictures if s.get("review_pictures", True) else None)
 
@@ -1792,6 +1837,7 @@ class App(tk.Tk):
         self.e_scene.delete("1.0", "end")
         self.e_scene.insert("1.0", json.dumps(sl.get("scene") or {}, indent=2, ensure_ascii=False))
         self.real_img.set(sl.get("visual") == "comfy")
+        self.slide_look.set({"2d": "2D", "3d": "3D"}.get(str(sl.get("look") or "").lower(), "Auto"))
         self.e_photo.delete(0, "end")
         ph = sl.get("photo") or {}
         self.e_photo.insert(0, sl.get("photo_query") or ph.get("query", ""))
@@ -1809,6 +1855,11 @@ class App(tk.Tk):
         sl["caption"] = self.e_caption.get().strip()
         sl["narration"] = self.e_narr.get("1.0", "end").strip()
         sl["visual"] = "comfy" if self.real_img.get() else "3d"
+        lk = {"2D": "2d", "3D": "3d"}.get(self.slide_look.get(), "")
+        if lk:
+            sl["look"] = lk
+        else:
+            sl.pop("look", None)
         q = self.e_photo.get().strip()
         if q != (sl.get("photo_query") or (sl.get("photo") or {}).get("query", "")):
             sl.pop("photo", None)
@@ -1833,9 +1884,16 @@ class App(tk.Tk):
         sl = copy.deepcopy(self.project["slides"][i])
         short = self.fmt.get() == "Short only" or self.project.get("format") == "short"
 
+        s = self.collect()
+        from vid3d.flat.convert import plan_styles
+        look = plan_styles(copy.deepcopy(self.project["slides"]), s.get("scene_style", "3d"))[i]
+
         def job():
-            from vid3d.frames import preview
+            from vid3d.frames import preview, preview_2d
             W, H = (self._px(338), self._px(600)) if short else (self._px(640), self._px(360))
+            if look != "3d":
+                return preview_2d(sl, look, W, H, theme=s.get("theme", "Clean"),
+                                  flat_theme=s.get("flat_theme", "Paper"), seed=i)
             return preview(sl.get("scene") or {}, sl, W, H, theme=self.s.get("theme", "Clean"), seed=i)
 
         def done(img):

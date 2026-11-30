@@ -30,6 +30,8 @@ DEFAULTS = {
     "make_thumbnail": True, "make_shorts": True, "shorts_count": 3,
     "depth_of_field": True,   # close-ups: the subject sharp, the background softly blurred
     "motion_blur": True,      # fast movement blurs like a real camera (graphics card only; slower to render)
+    "scene_style": "3d",      # 3d | mixed (2D on a screen where it explains better) | 2d (stick figures)
+    "flat_theme": "Paper",    # the 2D look (Stick Explainer's themes); screens in Mixed use Whiteboard
     "variety": True,          # no two scenes in a row look alike: new camera moves, or a real picture instead
     "pictures": "some",       # off | some (the writer's picks + the Wikipedia article's) | lots (plain slides too)
     "picture_style": "mixed",  # mixed | framed (on an easel in the 3D scene) | full (whole screen, slow zoom)
@@ -189,6 +191,20 @@ def _open_pipe(out, W, H, fps, encoder):
                             creationflags=CREATE_NO_WINDOW)
 
 
+def flat_spec(sl, spec, s, voice, image):
+    """(spec, 2D job info or None) for a slide the plan made 2D: a full 2D slide, or 2D on a screen in 3D."""
+    look = sl.get("_look2d", "3d")
+    if look == "3d" or image or (spec or {}).get("_photo"):   # a real picture keeps its slide as it is
+        return spec, None
+    from .flat.convert import to_2d
+    flat = {"mode": look, "slide": to_2d(sl, figures=look == "flat"), "voice": voice,
+            "lead": float(s.get("lead_in", 0.0)),
+            "theme": s.get("flat_theme", "Paper") if look == "flat" else "Whiteboard"}
+    if look == "screen":
+        spec = {"type": "screen", "env": "studio", "_mb": False, "_cuts": False}
+    return spec, flat
+
+
 def render_segment(job):
     """Runs in a worker process: draws every frame of one slide and encodes it. Returns the mp4 path."""
     from .frames import render_frame
@@ -205,10 +221,26 @@ def render_segment(job):
     for encoder in ([job["encoder"], "x264"] if job["encoder"] != "x264" else ["x264"]):
         p = _open_pipe(tmp, W, H, fps, encoder)
         try:
+            flat = job.get("flat")
+            player = None
+            if flat and not job.get("image"):
+                from .flat.player import FlatPlayer
+                player = FlatPlayer(flat["slide"], dur, flat.get("lead", 0.0), flat.get("voice"),
+                                    job.get("seed", 0), W, H, flat.get("theme", "Paper"),
+                                    screen=flat["mode"] == "screen")
             if job.get("image"):
                 _kenburns(p, job, n, W, H, fps, words)
+            elif player is not None and flat["mode"] == "flat":
+                from .frames import render_flat_frame
+                for i in range(n):
+                    img = render_flat_frame(player, i / fps, dur, words, job.get("watermark", ""),
+                                            job.get("fade_in", 0), job.get("fade_out", 0), job.get("trans_in"),
+                                            job.get("trans_out"))
+                    p.stdin.write(img.tobytes())
             else:
                 sc = Scene(job["spec"], dur, W / H, job.get("seed", 0))
+                if player is not None and sc.screen:
+                    sc.screen["fn"] = player.raw
                 for i in range(n):
                     t = i / fps
                     img = render_frame(sc, t, W, H, job["slide"], job["theme"], job["ss"], words, job.get("watermark", ""),
@@ -509,6 +541,14 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
         sl["_vary"] = v
     if any(vplan):
         log("Variety: " + variety.summary(vplan))
+    from .flat.convert import plan_styles
+    looks = plan_styles(slides, s.get("scene_style", "3d"))
+    for sl, lk in zip(slides, looks):
+        sl["_look2d"] = lk
+    if any(lk != "3d" for lk in looks):
+        n2 = sum(1 for lk in looks if lk != "3d")
+        log(f"2D scenes: {n2} of {len(slides)} slide(s)" + (" (on a screen in the 3D world)" if "screen" in looks
+                                                           else ""))
 
     # ---- real pictures (free for monetized videos)
     credits = []
@@ -576,13 +616,14 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
             n_photo += 1
             if image and s.get("photo_captions", True):
                 pic_caption = ph.get("_caption", "")
+        spec, flat = flat_spec(sl, spec, s, voices[i], image)
         key = _h(spec, sub, durs[i], W, H, fps, ss, theme, words, s.get("watermark"), image, credit, i == 0,
-                 i == len(slides) - 1, enc, renderer, tr_in, tr_out, "v2")
+                 i == len(slides) - 1, enc, renderer, tr_in, tr_out, flat, "v2")
         jobs.append({"spec": spec, "slide": sub, "dur": durs[i], "W": W, "H": H, "fps": fps, "ss": ss, "theme": theme,
                      "out": os.path.join(cache, f"seg_{key}.mp4"), "encoder": enc, "seed": i, "words": words,
                      "watermark": s.get("watermark", ""), "image": image, "credit": credit,
                      "renderer": renderer, "trans_in": tr_in, "trans_out": tr_out, "pic_caption": pic_caption,
-                     "motion_blur": spec["_mb"],
+                     "motion_blur": spec["_mb"], "flat": flat,
                      "fade_in": s["fade"] if i == 0 else 0, "fade_out": s["fade"] if i == len(slides) - 1 else 0})
     todo = [j for j in jobs if not (os.path.isfile(j["out"]) and os.path.getsize(j["out"]) > 1000)]
     workers = int(s.get("workers") or 0) or max(1, min(5 if renderer == "gpu" else (8 if enc == "nvenc" else 12),
@@ -1008,11 +1049,12 @@ def make_shorts(project, slides, voices, durs, spans, s, out_dir, cache, enc, fp
             spec["_mb"] = bool(s.get("motion_blur", True))
             tr_in = {"kind": "whip", "dur": 0.28, "dir": 1 if i % 2 else -1} if i > a else None
             tr_out = {"kind": "whip", "dur": 0.28, "dir": -1 if i % 2 else 1} if i < b - 1 else None
+            spec, flat = flat_spec(sl, spec, s, voices[i], None)
             key = _h(spec, sub, durs[i], W, H, fps, ss, theme, words, "short", enc, tr_in, tr_out,
-                     s.get("renderer"), "v2")
+                     s.get("renderer"), flat, "v2")
             jobs.append({"spec": spec, "slide": sub, "dur": durs[i], "W": W, "H": H, "fps": fps,
                          "renderer": check_renderer.last if hasattr(check_renderer, "last") else "auto",
-                         "trans_in": tr_in, "trans_out": tr_out, "motion_blur": spec["_mb"],
+                         "trans_in": tr_in, "trans_out": tr_out, "motion_blur": spec["_mb"], "flat": flat,
                          "ss": ss, "theme": theme, "out": os.path.join(cache, f"sseg_{key}.mp4"), "encoder": enc,
                          "seed": i, "words": words, "watermark": s.get("watermark", ""),
                          "fade_in": 0, "fade_out": 0.25 if i == b - 1 else 0})

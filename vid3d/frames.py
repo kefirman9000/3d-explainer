@@ -55,12 +55,67 @@ def _draw3d(scene, t, W, H, ss, trans_in, trans_out):
     tr = _transition(trans_in, trans_out, t, scene.dur)
     if tr and tr[0] in ("whip", "zoom"):
         cam = _move_camera(cam, tr[0], tr[1], tr[2], tr[3])
-    quads = photo_quads(scene, t)
-    img = render(meshes, cam, W, H, look, ss=ss, quads=quads)
+    quads = photo_quads(scene, t) or []
+    scr = getattr(scene, "screen", None)
+    shown = scr["fn"](t) if scr and scr.get("fn") else None
+    if shown is not None:
+        quads.append((scr["corners"], shown[0], shown[1], 1.0))
+    img = render(meshes, cam, W, H, look, ss=ss, quads=quads or None)
+    from .engine import BACKEND
     if getattr(scene, "photo", None):
-        from .engine import BACKEND
         img = draw_photo(img, scene, t, cam, warp=BACKEND["last"] != "gpu")
+    if shown is not None and BACKEND["last"] != "gpu":
+        img = _warp_onto(img, shown[0], scr["corners"], cam)
     return img, meshes, cam, look, labels, tr
+
+
+def _warp_onto(img, src, corners, cam):
+    """Paint a picture onto a flat quad in the scene (the CPU renderer's way of texturing)."""
+    from PIL import Image, ImageDraw
+    W, H = img.size
+    P, z = cam.project(corners, W, H)
+    if (z <= 0.1).any():
+        return img
+    dst = [tuple(p) for p in P.tolist()]
+    sw, sh = src.size
+    try:
+        c = _coeffs(dst, [(0, 0), (sw, 0), (sw, sh), (0, sh)])
+    except Exception:
+        return img
+    warped = src.transform((W, H), Image.PERSPECTIVE, c, Image.BILINEAR)
+    mask = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(mask).polygon(dst, fill=255)
+    return Image.composite(warped, img, mask)
+
+
+def render_flat_frame(player, t, dur, words=None, watermark="", fade_in=0.0, fade_out=0.0, trans_in=None,
+                      trans_out=None):
+    """A full-screen 2D slide frame with the same transitions, words, watermark and fades as the 3D ones."""
+    img, _ = player.frame(t)
+    tr = _transition(trans_in, trans_out, t, dur)
+    if tr and tr[0] in ("whip", "zoom"):
+        from PIL import Image
+        W, H = img.size
+        if tr[0] == "whip":   # slide the drawing sideways, blurred, like a camera whip
+            off = int(W * 0.35 * tr[1] * tr[2] * (-1 if tr[3] == "out" else 1))
+            moved = Image.new("RGB", (W, H), img.getpixel((2, 2)))
+            moved.paste(img, (off, 0))
+            img = moved
+        img = _motion_blur(img, tr[0], tr[1])
+    elif tr and tr[0] == "fade":
+        img = overlay.fade(img, 1 - tr[1], (255, 255, 255))
+    if words:
+        img = overlay.draw_words(img, words, t)
+    if watermark:
+        img = overlay.draw_watermark(img, watermark)
+    k = 1.0
+    if fade_in > 0 and t < fade_in:
+        k = t / fade_in
+    if fade_out > 0 and t > dur - fade_out:
+        k = min(k, (dur - t) / fade_out)
+    if k < 1.0:
+        img = overlay.fade(img, k, (0, 0, 0))
+    return img
 
 
 def render_frame(scene, t, W, H, slide=None, theme="Clean", ss=2, words=None, watermark="", show_caption=True,
@@ -127,6 +182,19 @@ def render_frame(scene, t, W, H, slide=None, theme="Clean", ss=2, words=None, wa
 def preview(spec, slide=None, W=960, H=540, t=None, dur=8.0, theme="Clean", seed=0):
     sc = Scene(spec, dur, W / H, seed)
     return render_frame(sc, dur * 0.65 if t is None else t, W, H, slide, theme, ss=2)
+
+
+def preview_2d(slide, look, W=960, H=540, theme="Clean", flat_theme="Paper", seed=0):
+    """A 2D slide as it will look: full screen ("flat") or on a screen in the 3D world ("screen")."""
+    from .flat.convert import to_2d
+    from .flat.player import FlatPlayer
+    fp = FlatPlayer(to_2d(slide, figures=look == "flat"), 8.0, 0.3, None, seed, W, H,
+                    flat_theme if look == "flat" else "Whiteboard", screen=look == "screen", reveal="all")
+    if look == "flat":
+        return fp.frame(6.0)[0]
+    sc = Scene({"type": "screen"}, 8.0, W / H, seed)
+    sc.screen["fn"] = fp.raw
+    return render_frame(sc, 5.0, W, H, slide, theme, ss=2)
 
 
 _PHOTO_CACHE = {}

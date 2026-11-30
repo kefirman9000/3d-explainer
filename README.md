@@ -66,6 +66,12 @@ It looks and works like Stick Explainer, in light or dark mode (🌙 in the top 
 - **Edited like a real video:** long lines get 2-3 camera shots (wide, a close-up of what's being talked about, another angle), and scenes flow together with whip pans and zoom-throughs (or fades, or cuts).
 - **Depth of field on close-ups:** what the camera is looking at stays sharp and the background softly blurs, like a real lens (on the graphics card or the CPU; *Render* tab).
 - **Variety:** no two scenes in a row look alike. Each slide gets a different camera move from the last two, a scene that would repeat in a plain studio gets another studio look, and one that would repeat in a place the story needs (the Moon, a forest…) gets a real picture instead, or at least a new angle (*Render* tab).
+- **2D scenes too (Scenes on the ★ Easy tab):**
+  - **3D only** (the default).
+  - **Mixed:** most slides stay 3D. Steps, pyramids, timelines, maps of several places, "1 in 4" and ideas the 3D kit can only show as icons appear in 2D **on a big screen inside the 3D world** (at most 1 slide in 3, never two in a row).
+  - **2D only:** the whole video in Stick Explainer's style, with stick figures that talk and blink, icons, charts, diagrams and maps, using the same drawing code. Pick the **2D look** (Paper, Whiteboard, Chalkboard and more).
+  - Set any slide to **2D** or **3D** yourself with *Look* in the Scenes tab. 👁 Preview shows it as it will look.
+  - **⚡ Quick 2D draft:** the whole video in 2D at 720p in a fraction of the time, to check timing, voice and pictures before the full 3D render (saved as `…_draft`).
 - **Animation that feels filmed:**
   - Things arrive in their own way: heavy things drop in and bounce, buildings and trees grow out of the ground, signs and screens flip round, people and animals hop in, flying things swoop in.
   - Cars, walkers and planes speed up and slow down instead of moving at one speed. Things that cross the scene use a lane in front of everything else.

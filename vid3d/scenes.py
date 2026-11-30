@@ -205,7 +205,7 @@ class Scene:
         self.aspect = aspect
         self.seed = seed
         self.kind = (self.spec.get("type") or "world").lower().replace(" ", "_")
-        if self.kind not in TYPES:
+        if self.kind not in TYPES and self.kind != "screen":
             self.kind = "world"
         self.objs = []
         self.env_name = envs.resolve(self.spec.get("env") or "")
@@ -223,6 +223,7 @@ class Scene:
         self.sentence_ends = [float(c[0]) for c in raw if len(c) > 2 and c[2]]
         self.effects = []           # (name, anchor fn(t) -> (x, y, z), start, seed, scale)
         self.dof = None             # (focus distance, strength) on close-ups, set by camera()
+        self.screen = None          # a 2D slide shown on a screen in the 3D world: {"corners", "fn"(t)}
         getattr(self, "_build_" + self.kind)()
         if not self.look:
             self._set_env(self.env_name)
@@ -235,7 +236,7 @@ class Scene:
                 if not getattr(o, "radius", None) or o.radius == 0.5:
                     o.radius = self._footprint(o)
             self.env_meshes = self._group(self._clear_scenery(self._raw_env))
-        if self.cam_mode not in CAMERAS:
+        if self.cam_mode not in CAMERAS and self.kind != "screen":
             self.cam_mode = random.Random(seed * 7 + len(str(spec))).choice(["orbit", "push", "rise", "pan", "orbit"])
         if not self.fixed_target:
             self._frame_focus()
@@ -767,6 +768,10 @@ class Scene:
             el = 2 + 8 * k
             dist *= 0.9
             tg = tg + np.array([0, 0.2, 0], np.float32)
+        elif m == "gentle":   # the 2D screen: a slow, small move so the picture stays easy to read
+            dist *= 1.03 - 0.05 * k
+            az += -7 + 14 * k
+            el += 2 * k
         elif m == "top":
             el = 55 - 10 * k
             az += 20 * k
@@ -1086,6 +1091,31 @@ class Scene:
         el = {"rise": 6 + 22 * k, "push": 18, "orbit": 14, "pull": 12}[shot["mode"]]
         dist = self.dist * {"push": 1.05 - 0.15 * k, "pull": 0.9 + 0.15 * k}.get(shot["mode"], 1.0)
         return Camera.orbit(tg, dist, az, el, 38)
+
+    def _build_screen(self):
+        """A big screen on a stand in a studio; frames.py paints the 2D slide onto it (self.screen["fn"])."""
+        self._set_env(self.spec.get("env") or "studio")
+        w = 5.2
+        h = w * 9 / 16
+        cy = 0.62 + h / 2
+        bezel = rounded_box(w + 0.28, h + 0.28, 0.14, 0.07, 3, "#262a35", center_y=True, shine=0.6).moved((0, cy, -0.02))
+        stand = [cylinder(0.08, cy - h / 2, 16, "#9aa3ad", shine=0.5).moved((0, 0, -0.05)),
+                 rounded_box(1.3, 0.06, 0.7, 0.03, 2, "#7d8590", shine=0.4).moved((0, 0, -0.05))]
+        parts = [bezel] + stand
+        self.objs.append(Obj("screen", (0, 0, 0), 0, 1.0, appear=0.0, focus=True, pop=False,
+                             meshes_fn=lambda t: parts))
+        z = 0.055
+        self.screen = {"corners": np.array([(-w / 2, cy + h / 2, z), (w / 2, cy + h / 2, z),
+                                            (w / 2, cy - h / 2, z), (-w / 2, cy - h / 2, z)], np.float32),
+                       "fn": None}
+        fill = 0.72 if self.aspect >= 1 else 0.94       # how much of the frame's width the screen fills
+        half_w = (w + 0.28) / 2
+        self.target = np.array([0, cy + (0.12 if self.aspect >= 1 else 0.0), 0], np.float32)
+        # the lens angle is measured on the frame's shorter side: wide frames see aspect x more across
+        self.dist = float(half_w / (fill * max(self.aspect, 1.0) * math.tan(math.radians(19))))
+        self.base_elev, self.base_azim = 3.0, 0.0
+        self.fixed_target = True
+        self.cam_mode = "gentle"
 
     def _build_globe(self):
         self._set_env(self.spec.get("env") or "space")
