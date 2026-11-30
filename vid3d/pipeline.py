@@ -28,6 +28,8 @@ DEFAULTS = {
     "music": "builtin:calm_pad", "music_volume": 0.10, "studiolab_path": "", "duck_music": True,
     "sfx": "subtle", "burn_subtitles": False, "watermark": "",
     "make_thumbnail": True, "make_shorts": True, "shorts_count": 3,
+    "depth_of_field": True,   # close-ups: the subject sharp, the background softly blurred
+    "variety": True,          # no two scenes in a row look alike: new camera moves, or a real picture instead
     "pictures": "some",       # off | some (the writer's picks + the Wikipedia article's) | lots (plain slides too)
     "picture_style": "mixed",  # mixed | framed (on an easel in the 3D scene) | full (whole screen, slow zoom)
     "wiki_images": True, "photo_allow_sa": False, "photo_people": True, "credits_on_screen": True,
@@ -329,8 +331,22 @@ def music_track(project, s, total, out_dir, log=print, check=None):
         sfx.make_music(m.split(":", 1)[1], total + 2, p)
         return p, ""
     if os.path.isfile(m):
+        log(f"Music: your song “{os.path.basename(m)}”" + (" (loops to fit the video)" if _audio_len(m) < total - 1
+                                                            else ""))
         return m, ""
+    log(f"  Your song wasn't found ({m}); the video has no music")
     return None, ""
+
+
+def _audio_len(path):
+    """Length of an audio file in seconds (0 if it can't be read)."""
+    try:
+        r = subprocess.run([ffmpeg_exe(), "-hide_banner", "-i", path], capture_output=True, text=True,
+                           errors="replace", creationflags=CREATE_NO_WINDOW)
+        h, mi, se = re.search(r"Duration: (\d+):(\d+):([\d.]+)", r.stderr).groups()
+        return int(h) * 3600 + int(mi) * 60 + float(se)
+    except Exception:
+        return 0.0
 
 
 def mix_audio(voice_wav, music, out_m4a, total, s):
@@ -485,6 +501,14 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
         except Exception as e:
             log(f"  ComfyUI isn't available ({str(e)[:140]}); those slides use the 3D kit instead")
 
+    # ---- variety: no two scenes in a row alike (new camera moves; a real picture where a scene would repeat)
+    from . import variety
+    vplan = variety.plan(slides) if s.get("variety", True) else [{} for _ in slides]
+    for sl, v in zip(slides, vplan):
+        sl["_vary"] = v
+    if any(vplan):
+        log("Variety: " + variety.summary(vplan))
+
     # ---- real pictures (free for monetized videos)
     credits = []
     if s.get("pictures", "some") != "off":
@@ -536,10 +560,11 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
         if short:
             st, en = spans[i]
             words = caption_groups(word_times(sl["narration"], st, en))
-        spec = dict(sl.get("scene") or {})
+        spec = variety.apply(sl.get("scene"), sl.get("_vary"))
         st, en = spans[i]
         spec["_cues"] = cues_for(sl["narration"], st, en)
         spec["_cuts"] = bool(s.get("camera_cuts", True))
+        spec["_dof"] = bool(s.get("depth_of_field", True))
         tr_in, tr_out = transition_pair(slides, i, s.get("transitions", "whip"))
         image, credit = images.get(i), ""
         ph = sl.get("photo") or {}
@@ -662,7 +687,7 @@ def prepare_models(slides, s, log=print, check=None):
             if not key or key in done or key in ("text", "3d_text", "words", "number"):
                 continue
             done.add(key)
-            got = MD.resolve_any(name)
+            got = MD.resolve_any(name, icons=False)  # Poly Pizza first; icons are the last resort
             if not got and lib3d.SETTINGS["online"]:
                 if check:
                     check()
@@ -799,6 +824,19 @@ def add_pictures(project, slides, s, out_dir, credits, log=print, check=None):
             if path:
                 put(sl, q, path, credit, page, commons.LAST_CAPTION.get(q, ""))
                 n += 1
+    # variety: a 3D scene that would look like the one before gets a real picture instead (if one is found)
+    for sl in slides:
+        if not (sl.get("_vary") or {}).get("picture") or commons.slide_busy(sl):
+            continue
+        q = commons.search_query(sl, topic)
+        if not q:
+            continue
+        if check:
+            check()
+        path, credit, page = commons.fetch_photo(q, folder, lambda m: None, topic=topic)
+        if path:
+            put(sl, q, path, credit, page, commons.LAST_CAPTION.get(q, ""))
+            n += 1
     log(f"  {n} new picture(s); {len(credits)} in the video")
     return n
 
@@ -959,9 +997,11 @@ def make_shorts(project, slides, voices, durs, spans, s, out_dir, cache, enc, fp
             st, en = spans[i]
             words = caption_groups(word_times(sl["narration"], st, en))
             sub = {"caption": sl.get("caption", ""), "section": "", "_first_in_section": False}
-            spec = dict(sl.get("scene") or {})
+            from . import variety
+            spec = variety.apply(sl.get("scene"), sl.get("_vary"))
             spec["_cues"] = cues_for(sl["narration"], st, en)
             spec["_cuts"] = bool(s.get("camera_cuts", True))
+            spec["_dof"] = bool(s.get("depth_of_field", True))
             tr_in = {"kind": "whip", "dur": 0.28, "dir": 1 if i % 2 else -1} if i > a else None
             tr_out = {"kind": "whip", "dur": 0.28, "dir": -1 if i % 2 else 1} if i < b - 1 else None
             key = _h(spec, sub, durs[i], W, H, fps, ss, theme, words, "short", enc, tr_in, tr_out,

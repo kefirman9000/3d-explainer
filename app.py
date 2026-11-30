@@ -28,6 +28,8 @@ SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")
 PROJECTS = os.path.join(APP_DIR, "projects")
 OUTPUT = os.path.join(APP_DIR, "output")
 SAMPLE = os.path.join(APP_DIR, "examples", "sample_project.json")
+MUSIC_DIR = os.path.join(APP_DIR, "music")
+AUDIO_EXT = (".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".opus")
 PIC_STYLES = {"mixed": "Mostly full screen, now and then on an easel", "full": "Full screen only (slow zoom)",
               "framed": "On an easel in the 3D scene"}
 TONES = ["friendly, clear, a little funny", "calm and documentary", "energetic YouTuber", "serious and factual",
@@ -139,6 +141,7 @@ class App(tk.Tk):
         self.pbar = ttk.Progressbar(bar, length=260, mode="determinate", maximum=1000)
         self.pbar.pack(side="right", pady=2)
         ttk.Label(bar, textvariable=self.status, style="StripMuted.TLabel").pack(side="left")
+        self._enable_drop()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(100, self._poll)
         lp = self.s.get("last_project")
@@ -170,7 +173,7 @@ class App(tk.Tk):
         for key in ("burn_subtitles", "make_thumbnail", "make_shorts", "camera_cuts", "wiki_images",
                     "credits_on_screen", "photo_people", "photo_allow_sa", "src_nasa", "src_openverse", "src_met",
                     "src_smithsonian", "models_online", "models_allow_ccby", "review_pictures", "photo_captions", "smart_reading", "smart_pacing",
-                    "emphasis", "check_updates_on_start", "duck_music"):
+                    "emphasis", "check_updates_on_start", "duck_music", "depth_of_field", "variety"):
             var(key, bv)
         self.v["music_volume"] = dv(value=float(s.get("music_volume", 0.1)))
         self.v["tts_speed"] = dv(value=float(s.get("tts_speed", 1.0)))
@@ -349,6 +352,17 @@ class App(tk.Tk):
                      values=["Off", "Some", "Lots"]).pack(side="left")
         ttk.Combobox(o2, textvariable=self.pic_style, state="readonly", width=34,
                      values=list(PIC_STYLES.values())).pack(side="left", padx=6)
+        o3 = ttk.Frame(f)
+        o3.pack(fill="x", pady=(10, 0))
+        ttk.Label(o3, text="Music", font=big).pack(side="left", padx=(0, 8))
+        self.music_choices = self._music_choices()
+        cur = self.s.get("music") or "none"
+        self.music_label = tk.StringVar(value=next((l for l, v in self.music_choices.items() if v == cur), cur))
+        self._music_boxes = [ttk.Combobox(o3, textvariable=self.music_label, values=list(self.music_choices),
+                                          width=38, font=big)]
+        self._music_boxes[-1].pack(side="left")
+        ttk.Button(o3, text="🎵 Use my own song…", command=self.pick_music).pack(side="left", padx=8)
+        ttk.Label(o3, text="or drop a song file anywhere on this window", foreground=theme.MUTED).pack(side="left")
         self._build_easy_more(f)
 
         b = ttk.Frame(f)
@@ -399,12 +413,6 @@ class App(tk.Tk):
         lab("Look", 1, 0)
         ttk.Combobox(g, textvariable=self.v["theme"], values=list(THEMES), state="readonly", width=22).grid(
             row=1, column=1, sticky="w")
-        lab("Background music", 1, 2)
-        self.music_choices = self._music_choices()
-        cur = self.s.get("music") or "none"
-        self.music_label = tk.StringVar(value=next((l for l, v in self.music_choices.items() if v == cur), cur))
-        ttk.Combobox(g, textvariable=self.music_label, values=list(self.music_choices), width=30).grid(
-            row=1, column=3, sticky="w")
         lab("Between scenes", 2, 0)
         ttk.Combobox(g, textvariable=self.v["transitions"], values=["whip", "fade", "cut"], state="readonly",
                      width=22).grid(row=2, column=1, sticky="w")
@@ -430,10 +438,70 @@ class App(tk.Tk):
 
     def _music_choices(self):
         from vid3d import studiolab, sfx
-        ch = {"No music": "none", "🎹 Studio Lab · Auto (fits the topic)": "studiolab:auto"}
+        ch = {"No music": "none"}
+        songs = [os.path.join(MUSIC_DIR, f) for f in sorted(os.listdir(MUSIC_DIR), key=str.lower)
+                 if f.lower().endswith(AUDIO_EXT)] if os.path.isdir(MUSIC_DIR) else []
+        cur = self.s.get("music") or ""
+        if os.path.isfile(cur) and os.path.abspath(cur) not in map(os.path.abspath, songs):
+            songs.insert(0, cur)
+        for p in songs:
+            ch[self._song_label(p)] = p
+        ch["🎹 Studio Lab · Auto (fits the topic)"] = "studiolab:auto"
         ch.update({f"🎹 Studio Lab · {v[0]}": "studiolab:" + k for k, v in studiolab.PRESETS.items()})
         ch.update({label: "builtin:" + k for k, label in sfx.MUSIC_TRACKS.items()})
         return ch
+
+    @staticmethod
+    def _song_label(path):
+        return "🎵 My song · " + os.path.splitext(os.path.basename(path))[0]
+
+    def use_song(self, path):
+        """Use this audio file as the video's music (from the button, a drop, or the music folder)."""
+        path = os.path.abspath(path)
+        if not (os.path.isfile(path) and path.lower().endswith(AUDIO_EXT)):
+            return False
+        label = self._song_label(path)
+        if self.music_choices.get(label) not in (None, path):
+            label += f" ({os.path.basename(os.path.dirname(path))})"
+        self.music_choices = {**{k: v for k, v in self.music_choices.items() if k != label}, label: path}
+        order = ["No music", label] + [k for k in self.music_choices if k not in ("No music", label)]
+        self.music_choices = {k: self.music_choices[k] for k in order}
+        for box in getattr(self, "_music_boxes", []):
+            try:
+                box.configure(values=list(self.music_choices))
+            except tk.TclError:
+                pass
+        self.music_label.set(label)
+        self.log(f"Music: your song “{os.path.basename(path)}” will be used instead of generated music")
+        return True
+
+    def _enable_drop(self):
+        """Drop a song file anywhere on the window to use it as the music (needs tkinterdnd2; skipped quietly
+        if it isn't installed)."""
+        try:
+            from tkinterdnd2 import TkinterDnD, DND_FILES
+            TkinterDnD._require(self)
+        except Exception:
+            return
+
+        def on_drop(e):
+            for p in self.tk.splitlist(e.data):
+                if self.use_song(p):
+                    break
+            else:
+                messagebox.showinfo("Music", "Drop an audio file (mp3, wav, m4a, ogg, flac) to use it as the "
+                                             "video's music.", parent=self)
+            return e.action
+
+        def walk(w):
+            try:
+                w.drop_target_register(DND_FILES)
+                w.dnd_bind("<<Drop>>", on_drop)
+            except Exception:
+                pass
+            for c in w.winfo_children():
+                walk(c)
+        walk(self)
 
     def _easy_voice_id(self):
         return self.EASY_VOICES.get(self.easy_voice.get()) or self.s.get("voice") or "kokoro:af_heart"
@@ -656,9 +724,15 @@ class App(tk.Tk):
             row=2, column=1, sticky="w", padx=6)
         mu = ttk.LabelFrame(a, text="Music and sound")
         mu.pack(fill="x", pady=10)
-        row(mu, 0, "Background music", ttk.Combobox(mu, textvariable=self.music_label, values=list(
-            self.music_choices), width=34))
-        ttk.Button(mu, text="Use my own file…", style="Small.TButton", command=self.pick_music).grid(row=0, column=2)
+        mbox = ttk.Combobox(mu, textvariable=self.music_label, values=list(self.music_choices), width=34)
+        getattr(self, "_music_boxes", []).append(mbox)
+        row(mu, 0, "Background music", mbox)
+        ttk.Button(mu, text="🎵 Use my own song…", style="Small.TButton", command=self.pick_music).grid(row=0,
+                                                                                                    column=2)
+        ttk.Label(mu, text="Or drop a song file anywhere on this window, or put songs in the music folder. "
+                           "It loops if it's shorter than the video and fades out at the end.",
+                  foreground=theme.MUTED, wraplength=420, justify="left").grid(row=5, column=0, columnspan=3,
+                                                                               sticky="w", pady=(4, 0))
         row(mu, 1, "Music volume", ttk.Scale(mu, from_=0, to=0.3, variable=self.v["music_volume"], length=200))
         ttk.Checkbutton(mu, text="Music gets quieter while the narrator talks", variable=self.v["duck_music"]).grid(
             row=2, column=1, sticky="w", padx=6)
@@ -735,6 +809,10 @@ class App(tk.Tk):
         t.insert("end", f"\nOBJECTS (\"model\") — {len(models.MODELS)} built in, plus your models3d folder\n")
         for k, v in sorted(models.MODELS.items()):
             t.insert("end", f"  {k}: {v[1]}\n")
+        from vid3d import icons
+        t.insert("end", f"\nICONS — anything not above and not in your models3d folder is shown as a 3D sign with a "
+                        f"matching icon ({len(icons.names()):,} Lucide icons, free for monetized videos), "
+                        "e.g. \"gavel\", \"vote\", \"justice\", \"password\", \"wifi\"\n")
         t.insert("end", "\nWHERE: " + ", ".join(scenes.WHERE) + "\n")
         t.insert("end", "ACTION: " + ", ".join(scenes.ACTIONS) + "\n")
         t.insert("end", "CAMERA: " + ", ".join(scenes.CAMERAS) + "\n")
@@ -777,6 +855,11 @@ class App(tk.Tk):
                                                    values=["whip", "fade", "cut"], state="readonly", width=10))
         ttk.Checkbutton(vid, text="Camera cuts on long lines", variable=self.v["camera_cuts"]).grid(
             row=7, column=1, sticky="w", padx=6)
+        ttk.Checkbutton(vid, text="Depth of field on close-ups (background softly blurred)",
+                        variable=self.v["depth_of_field"]).grid(row=8, column=1, columnspan=2, sticky="w", padx=6)
+        ttk.Checkbutton(vid, text="Variety: no two scenes in a row alike (new camera moves; a real picture "
+                                  "where a scene would repeat)",
+                        variable=self.v["variety"]).grid(row=9, column=1, columnspan=2, sticky="w", padx=6)
         ex = ttk.LabelFrame(top, text="Extras", padding=10)
         ex.pack(side="left", fill="both", expand=True, padx=12)
         ttk.Checkbutton(ex, text="Thumbnail", variable=self.v["make_thumbnail"]).grid(row=0, column=0, sticky="w")
@@ -994,9 +1077,11 @@ class App(tk.Tk):
             self.v[key].set(p)
 
     def pick_music(self):
-        p = filedialog.askopenfilename(filetypes=[("Audio", "*.mp3 *.wav *.m4a *.ogg *.flac")])
+        p = filedialog.askopenfilename(title="Pick a song for the video",
+                                       initialdir=MUSIC_DIR if os.path.isdir(MUSIC_DIR) else None,
+                                       filetypes=[("Audio", " ".join("*" + e for e in AUDIO_EXT))])
         if p:
-            self.music_label.set(p)
+            self.use_song(p)
 
     # ------------------------------------------------------------------ writing + rendering
     def _llm(self):

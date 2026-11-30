@@ -511,3 +511,60 @@ def render(meshes, cam, W, H, look, background, bg_key, quads=None, samples=4, g
         img = Image.fromarray(np.clip(a, 0, 255).astype(np.uint8))
         ctx.viewport = (0, 0, W, H)
     return img
+
+
+# ---------------------------------------------------------------- depth (for depth of field)
+DEPTH_VS = """
+#version 330
+uniform mat4 u_mvp;
+in vec3 in_pos;
+out vec3 v_pos;
+void main() { v_pos = in_pos; gl_Position = u_mvp * vec4(in_pos, 1.0); }
+"""
+DEPTH_FS = """
+#version 330
+uniform vec3 u_eye;
+in vec3 v_pos;
+out vec4 f_color;
+void main() { f_color = vec4(length(v_pos - u_eye), 0.0, 0.0, 1.0); }
+"""
+
+
+def depth(meshes, cam, w, h):
+    """(h, w) float32 distance from the camera to the nearest solid surface; 1e4 where there's nothing."""
+    import moderngl
+    ctx = context()
+    res = _state()["res"]
+    if "depth_prog" not in res:
+        res["depth_prog"] = ctx.program(vertex_shader=DEPTH_VS, fragment_shader=DEPTH_FS)
+    key = ("dfbo", w, h)
+    if key not in res:
+        for k in [k for k in res if isinstance(k, tuple) and k[0] == "dfbo"]:
+            for obj in res[k]:
+                obj.release()
+            del res[k]
+        tex = ctx.texture((w, h), 1, dtype="f4")
+        dep = ctx.depth_renderbuffer((w, h))
+        res[key] = (ctx.framebuffer(color_attachments=[tex], depth_attachment=dep), tex, dep)
+    fbo = res[key][0]
+    tris = [m.v[m.f].astype(np.float32).reshape(-1, 3) for m in meshes
+            if m is not None and len(m.f) and m.alpha > 0.3]
+    fbo.use()
+    ctx.viewport = (0, 0, w, h)
+    fbo.clear(1e4, 0.0, 0.0, 1.0, depth=1.0)
+    if tris:
+        r, u, f = cam.basis()
+        eye = cam.eye.astype(np.float64)
+        mvp = _perspective(cam, w, h) @ _view(eye, r.astype(np.float64), u.astype(np.float64), f.astype(np.float64))
+        prog = res["depth_prog"]
+        prog["u_mvp"].write(_mat(mvp))
+        prog["u_eye"].value = tuple(float(x) for x in eye)
+        ctx.enable(moderngl.DEPTH_TEST)
+        ctx.disable(moderngl.BLEND)
+        buf = ctx.buffer(np.concatenate(tris).tobytes())
+        vao = ctx.vertex_array(prog, [(buf, "3f", "in_pos")])
+        vao.render(moderngl.TRIANGLES)
+        vao.release()
+        buf.release()
+    raw = fbo.read(components=1, dtype="f4", alignment=1)
+    return np.frombuffer(raw, np.float32).reshape(h, w)[::-1].copy()

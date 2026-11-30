@@ -20,7 +20,7 @@ It looks and works like Stick Explainer, in light or dark mode (🌙 in the top 
 
 - **Top bar:** New, Open, Save, Load sample, 🩺 Check my setup, 🌙 Dark / ☀ Light, 📝 Description, 🗂 Storyboard (every scene on one sheet; click one to edit it) and ⟳ Update.
 - **Status strip:** Ollama and ComfyUI (running or stopped, with Start/Stop and Free GPU buttons), whether 3D is drawn on your graphics card or the CPU, 🔇 Stop sound and ⏹ Stop current job.
-- **★ Easy:** type a topic, paste a link, an article or your own script, then pick what to make, how long, a voice, the language and pictures, and press **🎬 Make my video**. *More options* has the audience, tone, look, music and transitions.
+- **★ Easy:** type a topic, paste a link, an article or your own script, then pick what to make, how long, a voice, the language, pictures and music (or **🎵 Use my own song**), and press **🎬 Make my video**. *More options* has the audience, tone, look and transitions.
 - **1 Script:** the Ollama model, topic ideas, and writing the script on its own.
 - **2 Scenes:** every slide with a big 3D preview. Edit the narration, headline, 3D scene and picture search, or ask the AI for a new scene.
 - **3 Voice:** every voice, reading style, speed, voice polish, premium keys and pronunciations.
@@ -64,10 +64,13 @@ It looks and works like Stick Explainer, in light or dark mode (🌙 in the top 
     - big-number and title cards
 - **Timed to the narration:** things pop in when the narrator names them, rockets launch on "liftoff", bars rise as their labels are spoken, the globe turns to each country as it's mentioned, and timelines glide to each year.
 - **Edited like a real video:** long lines get 2-3 camera shots (wide, a close-up of what's being talked about, another angle), and scenes flow together with whip pans and zoom-throughs (or fades, or cuts).
+- **Depth of field on close-ups:** what the camera is looking at stays sharp and the background softly blurs, like a real lens (on the graphics card or the CPU; *Render* tab).
+- **Variety:** no two scenes in a row look alike. Each slide gets a different camera move from the last two, a scene that would repeat in a plain studio gets another studio look, and one that would repeat in a place the story needs (the Moon, a forest…) gets a real picture instead, or at least a new angle (*Render* tab).
 - **Effects:** confetti, sparks, sparkles, smoke, steam, dust, rain, snow, falling leaves or money, explosions, fireworks, bubbles, splashes and hearts.
 - **Solid 3D text** for years, numbers and titles.
 - **People that interact:** someone can walk over to someone else, point at things, talk with gestures, look at or wave at another object.
 - **Free CC0 3D model library:** drop Kenney, Quaternius or Poly Pizza packs (.glb, .obj or whole .zip files) into the `models3d` folder. The AI writer can then use thousands more objects. With a free Poly Pizza API key, anything missing is searched for and downloaded automatically: CC0 only, unless you allow CC-BY, which is then credited for you.
+- **Icons for everything else:** anything the kit and your library don't have ("gavel", "vote", "justice", "password", "wifi"…) is shown as a 3D sign with a matching icon from the 2,000+ [Lucide](https://lucide.dev) icons (ISC license, free for monetized videos), the same set Stick Explainer uses.
 - **Real pictures, like Stick Explainer**, from Wikimedia Commons, NASA, Openverse, the Smithsonian and the Met:
   - **Only free for monetized videos:** public domain, CC0 or CC BY (and CC BY-SA if you allow it), with logos and pictures of children skipped.
   - **Credits are written for you:** they go in the YouTube description, in `picture_licenses.txt`, and (optionally) in the picture's corner.
@@ -85,7 +88,8 @@ It looks and works like Stick Explainer, in light or dark mode (🌙 in the top 
   - **Premium, with your own key:** OpenAI, ElevenLabs, Azure and Google
   - **Optional Chatterbox voice cloning:** run `install_voice_clone.bat`
   - **Extras:** narrator styles, speed, voice polish and ▶ previews
-- **Music:** built-in tracks, any file of yours, or **🎹 Studio Lab** for new original music made for each video. The music ducks under the voice.
+- **Music:** built-in tracks, **your own song**, or **🎹 Studio Lab** for new original music made for each video. The music ducks under the voice.
+  - **Your own song:** press **🎵 Use my own song…**, drop an mp3/wav/m4a/ogg/flac file anywhere on the window, or put songs in the `music` folder and pick them from the list. A short song loops to fit the video; every song fades out at the end.
 - **Output:**
   - **Video:** MP4 at 720p, 1080p or 1440p, 24, 30 or 60 fps (NVIDIA NVENC when available), at -16 LUFS loudness
   - **Subtitles:** an `.srt` file, or burned into the video

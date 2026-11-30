@@ -178,7 +178,9 @@ def catalogue():
    ENV: {env_names}
    MODEL: {model_names}{lib_line}
    Any other simple real-world object or animal in 1-2 words is also allowed ("giraffe", "windmill", "piano"): it is
-   looked up in a free 3D model library. Use "text" with "text": "1969" for big solid 3D words or numbers.
+   looked up in a free 3D model library; if none is found, it's shown as a sign with a matching icon (abstract
+   ideas work too: "justice", "vote", "password", "law"). Use "text" with "text": "1969" for big solid 3D words or
+   numbers.
    WHERE: center, left, right, front, back, front_left, front_right, back_left, back_right, far_left, far_right,
           far, sky, sky_left, sky_right, above
    ACTION: none, spin, turn, bob, pulse, shake, drive (vehicles cross), walk / run (people/animals cross), fly
