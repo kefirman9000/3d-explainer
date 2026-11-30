@@ -3,6 +3,8 @@ name: Windows release
 on:
   push:
     tags: ["v*"]
+    branches: [main]
+    paths: [VERSION]   # bumping the VERSION file on main publishes a new Windows release
   workflow_dispatch:
     inputs:
       tag:
@@ -22,7 +24,11 @@ jobs:
 
       - name: Resolve tag
         id: tag
-        run: echo "tag=${{ github.event.inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+        run: |
+          if [ -n "${{ github.event.inputs.tag }}" ]; then TAG="${{ github.event.inputs.tag }}";
+          elif [ "${{ github.ref_type }}" = "tag" ]; then TAG="${{ github.ref_name }}";
+          else TAG="v$(tr -d '[:space:]' < VERSION)"; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Build Windows zip
         run: |
@@ -41,6 +47,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: 3D Explainer ${{ steps.tag.outputs.tag }} (Windows)
           make_latest: true
           files: ${{ env.ZIP }}
