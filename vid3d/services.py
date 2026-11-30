@@ -69,7 +69,7 @@ class OllamaService:
         if self.running():
             log("Ollama is already running")
             return True
-        from .script_gen import Ollama
+        from .script import Ollama
         Ollama(self.url).ensure_running(log)
         log("Ollama started")
         return True

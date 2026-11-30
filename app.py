@@ -2,6 +2,7 @@
 
 Topic / Wikipedia link / pasted article / your own script -> Ollama writes the script and plans every 3D scene ->
 natural narration -> animated 3D video (MP4) + subtitles + chapters + thumbnail + Shorts.
+Same window layout and look as Stick Explainer (light and dark mode).
 """
 import copy
 import json
@@ -10,6 +11,7 @@ import os
 import queue
 import subprocess
 import sys
+import tempfile
 import threading
 import traceback
 import webbrowser
@@ -19,31 +21,38 @@ from tkinter import ttk, filedialog, messagebox
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, APP_DIR)
 
+from vid3d import theme  # noqa: E402
+
 REPO = "kefirman9000/3d-explainer"
-PIC_STYLES = {"mixed": "Mixed: full screen + in the 3D scene", "full": "Full screen (slow zoom)",
-              "framed": "In the 3D scene (on an easel)"}
 SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")
 PROJECTS = os.path.join(APP_DIR, "projects")
 OUTPUT = os.path.join(APP_DIR, "output")
+SAMPLE = os.path.join(APP_DIR, "examples", "sample_project.json")
+PIC_STYLES = {"mixed": "Mixed: full screen + in the 3D scene", "full": "Full screen (slow zoom)",
+              "framed": "In the 3D scene (on an easel)"}
+TONES = ["friendly, clear, a little funny", "calm and documentary", "energetic YouTuber", "serious and factual",
+         "storytelling, dramatic", "simple, for kids"]
+LENGTHS = ["Short (under 60 s)", "3 minutes", "5 minutes", "8 minutes", "10 minutes", "15 minutes", "20 minutes",
+           "30 minutes"]
+FORMATS = ["Long video + Shorts", "Long video only", "Short only"]
+SCENE_HELP = ("type: world (env + objects), globe, bar_chart, pie_chart, timeline, layers, pyramid, process, crowd, "
+              "solar_system, molecule, compare, big_number, title.\n"
+              "objects: model, where, action, label, to, effect, size, color, count.\n"
+              "actions: walk_to / point_at / talk need \"to\". Things appear when the narration names them.\n"
+              "All names are in the 3D kit list (Look tab › 3D kit).")
 
 
 def load_settings():
     from vid3d.pipeline import DEFAULTS
     s = dict(DEFAULTS)
+    s.update({"dark_mode": False, "easy_voice": "Heart — woman, American", "format_choice": FORMATS[0],
+              "length_choice": "8 minutes", "last_project": "", "check_updates_on_start": True})
     try:
         with open(SETTINGS_FILE, encoding="utf-8") as f:
             s.update(json.load(f))
     except Exception:
         pass
     return s
-
-
-def save_settings(s):
-    try:
-        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(s, f, indent=2)
-    except Exception:
-        pass
 
 
 def open_path(p):
@@ -55,327 +64,1216 @@ def open_path(p):
         subprocess.Popen(["xdg-open", p])
 
 
+def play_wav(path):
+    if sys.platform == "win32":
+        import winsound
+        winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+    else:
+        open_path(path)
+
+
+def stop_sound():
+    if sys.platform == "win32":
+        import winsound
+        winsound.PlaySound(None, winsound.SND_PURGE)
+
+
+class Cancelled(Exception):
+    pass
+
+
 class App(tk.Tk):
+    EASY_VOICES = {
+        "Heart — woman, American": "kokoro:af_heart", "Michael — man, American": "kokoro:am_michael",
+        "Emma — woman, British": "kokoro:bf_emma", "George — man, British": "kokoro:bm_george",
+        "Bella — woman, American": "kokoro:af_bella", "Fenrir — man, American": "kokoro:am_fenrir",
+        "Nicole — woman, American (soft)": "kokoro:af_nicole", "Puck — man, American (playful)": "kokoro:am_puck",
+        "Lily — woman, British": "kokoro:bf_lily", "Fable — man, British (storyteller)": "kokoro:bm_fable",
+        "Aoede — woman, American": "kokoro:af_aoede", "Adam — man, American (deep)": "kokoro:am_adam",
+    }
+
     def __init__(self):
+        theme.enable_dpi_awareness()
         super().__init__()
         from vid3d import net
         net.use_system_certificates()
         self.title("3D Explainer")
-        self.geometry("1180x800")
-        self.minsize(980, 680)
+        k = theme.ui_scale(self)
+        try:
+            sw, sh = int(self.winfo_screenwidth()), int(self.winfo_screenheight())
+        except Exception:
+            sw, sh = 1920, 1080
+        w, h = min(int(1280 * k), sw - 40), min(int(860 * k), sh - 80)
+        self.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
+        self.minsize(min(int(1050 * k), sw - 40), min(int(680 * k), sh - 80))
         self.s = load_settings()
         self.project = None
         self.project_path = None
+        self.sel = None
         self.q = queue.Queue()
         self.busy = False
-        self.cancel_flag = False
+        self.cancel_flag = threading.Event()
         self.last_result = None
         self._preview_img = None
-        style = ttk.Style(self)
-        try:
-            style.theme_use("vista" if sys.platform == "win32" else "clam")
-        except tk.TclError:
-            pass
-        style.configure("Big.TButton", font=("Segoe UI", 12, "bold"), padding=10)
-        style.configure("H.TLabel", font=("Segoe UI", 11, "bold"))
+        theme.set_dark(bool(self.s.get("dark_mode")))
+        theme.apply(self)
+        from vid3d import services
+        self.ollama_svc = services.OllamaService(self.s.get("ollama_url", "http://localhost:11434"))
+        self.comfy_svc = services.ComfyService(self.s.get("comfy_url", "http://127.0.0.1:8188"),
+                                               self.s.get("comfy_dir", ""))
+        self._build_vars()
+        self._build_toolbar()
+        self._build_services_bar()
         self.nb = ttk.Notebook(self)
-        self.nb.pack(fill="both", expand=True)
-        self.tab_make = ttk.Frame(self.nb, padding=10)
-        self.tab_edit = ttk.Frame(self.nb, padding=10)
-        self.tab_voice = ttk.Frame(self.nb, padding=10)
-        self.tab_settings = ttk.Frame(self.nb, padding=10)
-        self.tab_kit = ttk.Frame(self.nb, padding=10)
-        self.nb.add(self.tab_make, text="★ Make")
-        self.nb.add(self.tab_edit, text="Edit scenes")
-        self.nb.add(self.tab_voice, text="Voice & music")
-        self.nb.add(self.tab_settings, text="Settings")
-        self.nb.add(self.tab_kit, text="3D kit")
-        self._build_make()
-        self._build_edit()
-        self._build_voice()
-        self._build_settings()
-        self._build_kit()
+        self.nb.pack(fill="both", expand=True, padx=14, pady=(4, 0))
+        self._build_easy_tab()
+        self._build_script_tab()
+        self._build_scenes_tab()
+        self._build_voice_tab()
+        self._build_look_tab()
+        self._build_render_tab()
+        self._build_batch_tab()
+        self.status = tk.StringVar(value="Ready")
+        bar = ttk.Frame(self, style="Strip.TFrame", padding=(14, 6))
+        bar.pack(fill="x", side="bottom", before=self.nb)
+        self.pbar = ttk.Progressbar(bar, length=260, mode="determinate", maximum=1000)
+        self.pbar.pack(side="right", pady=2)
+        ttk.Label(bar, textvariable=self.status, style="StripMuted.TLabel").pack(side="left")
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(100, self._poll)
-        self.protocol("WM_DELETE_WINDOW", self._close)
+        lp = self.s.get("last_project")
+        if lp and os.path.isfile(lp):
+            try:
+                self.load_project(lp)
+            except Exception:
+                pass
+        if self.s.get("check_updates_on_start"):
+            self.after(1500, lambda: self.check_updates(quiet=True))
+        self._status_loop()
 
-    # ------------------------------------------------------------------ Make tab
-    def _build_make(self):
-        f = self.tab_make
-        top = ttk.Frame(f)
+    # ------------------------------------------------------------------ shared variables
+    def _build_vars(self):
+        s = self.s
+        sv, bv, dv = tk.StringVar, tk.BooleanVar, tk.DoubleVar
+        self.v = {}
+
+        def var(key, kind=sv):
+            val = s.get(key)
+            self.v[key] = kind(value=val if val is not None else ("" if kind is sv else 0))
+            return self.v[key]
+        for key in ("ollama_url", "ollama_model", "audience", "tone", "language", "resolution", "quality", "theme",
+                    "encoder", "renderer", "transitions", "watermark", "comfy_mode", "comfy_url", "comfy_workflow",
+                    "studiolab_path", "si_api_key", "polypizza_key", "comfy_dir"):
+            var(key)
+        for key in ("fps", "workers", "shorts_count", "short_seconds"):
+            self.v[key] = sv(value=str(s.get(key, "")))
+        for key in ("burn_subtitles", "make_thumbnail", "make_shorts", "camera_cuts", "wiki_images",
+                    "credits_on_screen", "photo_people", "photo_allow_sa", "src_nasa", "src_openverse", "src_met",
+                    "src_smithsonian", "models_online", "models_allow_ccby", "smart_reading", "smart_pacing",
+                    "emphasis", "check_updates_on_start", "duck_music"):
+            var(key, bv)
+        self.v["music_volume"] = dv(value=float(s.get("music_volume", 0.1)))
+        self.v["tts_speed"] = dv(value=float(s.get("tts_speed", 1.0)))
+        self.v["sfx"] = sv(value=s.get("sfx", "subtle"))
+        self.pics = sv(value={"off": "Off", "some": "Some", "lots": "Lots"}.get(s.get("pictures"), "Some"))
+        self.pic_style = sv(value=PIC_STYLES.get(s.get("picture_style"), PIC_STYLES["mixed"]))
+        self.fmt = sv(value=s.get("format_choice", FORMATS[0]))
+        self.length = sv(value=s.get("length_choice", "8 minutes"))
+        self.extra = sv(value="")
+        self.src_mode = sv(value="auto")
+
+    def _px(self, n):
+        return int(n * theme.ui_scale(self))
+
+    def _scaled(self, w, h):
+        k = theme.ui_scale(self)
+        try:
+            return f"{min(int(w * k), self.winfo_screenwidth() - 40)}x{min(int(h * k), self.winfo_screenheight() - 80)}"
+        except Exception:
+            return f"{w}x{h}"
+
+    # ------------------------------------------------------------------ header + services strip
+    def _build_toolbar(self):
+        tb = ttk.Frame(self, style="Header.TFrame", padding=(14, 8))
+        tb.pack(fill="x")
+        ttk.Label(tb, text="🧊  3D Explainer", style="Brand.TLabel").pack(side="left", padx=(0, 18))
+        for txt, cmd in (("New", self.new_project), ("Open…", self.open_project), ("Save", self.save_project),
+                         ("Load sample", self.load_sample)):
+            ttk.Button(tb, text=txt, style="Header.TButton", command=cmd).pack(side="left", padx=1)
+        self.title_var = tk.StringVar(value="(no project)")
+        ttk.Label(tb, textvariable=self.title_var, style="HeaderMuted.TLabel").pack(side="left", padx=18)
+        ttk.Button(tb, text="⟳ Update", style="Header.TButton", command=self.check_updates).pack(side="right")
+        ttk.Button(tb, text="🗂 Storyboard", style="Header.TButton", command=self.open_storyboard).pack(
+            side="right", padx=4)
+        ttk.Button(tb, text="📝 Description", style="Header.TButton", command=self.open_desc).pack(side="right",
+                                                                                                padx=4)
+        ttk.Button(tb, text="☀ Light" if theme.DARK else "🌙 Dark", style="Header.TButton",
+                   command=self.toggle_dark).pack(side="right", padx=4)
+        ttk.Button(tb, text="🩺 Check my setup", style="Header.TButton", command=self.check_setup).pack(
+            side="right", padx=4)
+        try:
+            from vid3d import updater
+            ver = updater.local_version().get("release") or updater.local_version().get("commit", "")[:7]
+        except Exception:
+            ver = ""
+        ttk.Label(tb, text=f"{ver or 'dev'}", style="HeaderMuted.TLabel").pack(side="right", padx=10)
+
+    def _build_services_bar(self):
+        sb = ttk.Frame(self, style="Strip.TFrame", padding=(14, 6))
+        sb.pack(fill="x")
+        ttk.Separator(self).pack(fill="x")
+        self._ollama_up = self._comfy_up = False
+
+        def svc(label, dot_w, toggle, free):
+            ttk.Label(sb, text=label, style="StripH.TLabel").pack(side="left")
+            dot = ttk.Label(sb, text="…", width=dot_w, style="Strip.TLabel")
+            dot.pack(side="left", padx=(6, 4))
+            btn = ttk.Button(sb, text="▶ Start", style="Small.TButton", width=8, command=toggle)
+            btn.pack(side="left")
+            ttk.Button(sb, text="Free GPU", style="Small.TButton", command=free).pack(side="left", padx=(4, 0))
+            ttk.Separator(sb, orient="vertical", style="Strip.TSeparator").pack(side="left", fill="y", padx=16)
+            return dot, btn
+        self.ollama_dot, self.ollama_btn = svc(
+            "Ollama  (AI writer)", 22,
+            lambda: self.run_side(lambda: (self.ollama_svc.stop if self._ollama_up else self.ollama_svc.start)(
+                self.log)),
+            lambda: self.run_side(lambda: self.ollama_svc.free_vram(self.log)))
+        self.comfy_dot, self.comfy_btn = svc(
+            "ComfyUI", 11,
+            lambda: self.run_side(lambda: self.comfy_svc.stop(self.log)) if self._comfy_up else self.start_comfy(),
+            lambda: self.run_side(lambda: self.comfy_svc.free_vram(self.log)))
+        ttk.Label(sb, text="3D", style="StripH.TLabel").pack(side="left")
+        self.gpu_dot = ttk.Label(sb, text="… checking", style="Strip.TLabel", width=24)
+        self.gpu_dot.pack(side="left", padx=(6, 4))
+        ttk.Button(sb, text="🔇 Stop sound", style="Small.TButton", command=stop_sound).pack(side="left")
+        ttk.Button(sb, text="⏹ Stop current job", style="Danger.TButton", command=self.stop).pack(side="right")
+        self.after(1200, self._check_gpu)
+
+    def _check_gpu(self):
+        def work():
+            from vid3d import engine
+            from vid3d.frames import preview
+            engine.set_backend(self.s.get("renderer", "auto"))
+            engine.BACKEND["failed"] = ""
+            try:
+                preview({"env": "studio", "objects": [{"model": "cube"}]}, None, 160, 90)
+            except Exception:
+                pass
+            return dict(engine.BACKEND)
+
+        def show(b):
+            gpu = b.get("last") == "gpu"
+            name = (b.get("info") or "").split(" (")[0][:22]
+            self.gpu_dot.configure(text=("● GPU " + name) if gpu else "● CPU (no GPU)",
+                                   foreground=theme.OK if gpu else theme.MUTED)
+        self.run_side(work, show)
+
+    def _status_loop(self):
+        def check():
+            o = self.ollama_svc.running()
+            c = self.comfy_svc.running()
+            return o, c, self.ollama_svc.loaded_models() if o else []
+
+        def show(r):
+            o, c, loaded = r
+            self._ollama_up, self._comfy_up = o, c
+            self.ollama_dot.configure(text="● running" + (f" · {loaded[0]}" if loaded else "") if o
+                                      else "○ stopped", foreground=theme.OK if o else theme.OFF)
+            self.comfy_dot.configure(text="● running" if c else "○ stopped", foreground=theme.OK if c else theme.OFF)
+            self.ollama_btn.configure(text="■ Stop" if o else "▶ Start")
+            self.comfy_btn.configure(text="■ Stop" if c else "▶ Start")
+            self.after(4000, self._status_loop)
+        self.run_side(check, show)
+
+    def start_comfy(self):
+        folder = self.v["comfy_dir"].get().strip()
+        if not folder:
+            folder = filedialog.askdirectory(title="Where is ComfyUI? (the folder with run_nvidia_gpu.bat or main.py)")
+            if not folder:
+                return
+            self.v["comfy_dir"].set(folder)
+        self.comfy_svc.folder = folder
+        self.run_side(lambda: self.comfy_svc.start(self.log))
+
+    # ------------------------------------------------------------------ ★ Easy
+    def _build_easy_tab(self):
+        f = ttk.Frame(self.nb, padding=(28, 22))
+        self.nb.add(f, text="★  Easy")
+        self.tab_easy = f
+        ttk.Label(f, text="What should the video be about?", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(f, text="Type a topic  ·  or paste a Wikipedia link  ·  or paste a whole article  ·  or your own "
+                          "script. The app figures out which one it is.", style="Sub.TLabel").pack(anchor="w",
+                                                                                                pady=(2, 10))
+        self.easy_text = tk.Text(f, height=6, wrap="word", font=(theme.FAMILY, 12), undo=True, padx=12, pady=10)
+        self.easy_text.pack(fill="x")
+        ir = ttk.Frame(f)
+        ir.pack(fill="x", pady=6)
+        ttk.Button(ir, text="🎲  Give me an idea", command=self.easy_idea).pack(side="left")
+        ttk.Button(ir, text="💡 Suggest topics", command=self.suggest).pack(side="left", padx=(6, 0))
+        ttk.Button(ir, text="Clear", command=lambda: (self.easy_text.delete("1.0", "end"), self._easy_detect())).pack(
+            side="left", padx=6)
+        self.own_script = tk.BooleanVar(value=False)
+        ttk.Checkbutton(ir, text="Read my text as the script", variable=self.own_script,
+                        command=self._easy_detect).pack(side="left", padx=(12, 0))
+        self.easy_kind = tk.StringVar(value="")
+        ttk.Label(ir, textvariable=self.easy_kind, foreground=theme.OK).pack(side="left", padx=12)
+        self.easy_text.bind("<KeyRelease>", lambda e: self._easy_detect())
+        self.easy_text.bind("<<Paste>>", lambda e: self.after(50, self._easy_detect))
+
+        big = (theme.FAMILY, 11)
+        o = ttk.Frame(f)
+        o.pack(fill="x", pady=12)
+        ttk.Label(o, text="What to make", font=big).grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ttk.Combobox(o, textvariable=self.fmt, state="readonly", width=20, font=big, values=FORMATS).grid(
+            row=0, column=1, sticky="w")
+        ttk.Label(o, text="How long?", font=big).grid(row=0, column=2, sticky="w", padx=(30, 8))
+        ttk.Combobox(o, textvariable=self.length, state="readonly", width=18, font=big, values=LENGTHS).grid(
+            row=0, column=3, sticky="w")
+        ttk.Label(o, text="Voice", font=big).grid(row=0, column=4, sticky="w", padx=(30, 8))
+        self.easy_voice = tk.StringVar(value=self.s.get("easy_voice") or next(iter(self.EASY_VOICES)))
+        ttk.Combobox(o, textvariable=self.easy_voice, state="readonly", width=32, font=big, height=20,
+                     values=list(self.EASY_VOICES) + ["(the voice chosen in the Voice tab)"]).grid(row=0, column=5,
+                                                                                                    sticky="w")
+        ttk.Button(o, text="▶", width=3, command=lambda: self._speak(
+            "Hi! This is how I'll sound in your 3D video.", self._easy_voice_id())).grid(row=0, column=6, padx=6)
+        self.fmt.trace_add("write", lambda *a: self._fmt_changed())
+
+        o2 = ttk.Frame(f)
+        o2.pack(fill="x", pady=(0, 6))
+        ttk.Label(o2, text="Language", font=big).pack(side="left", padx=(0, 8))
+        ttk.Combobox(o2, textvariable=self.v["language"], state="readonly", width=12, font=big,
+                     values=["English", "Spanish", "French", "German", "Italian", "Portuguese", "Hindi", "Dutch",
+                             "Polish", "Russian", "Turkish", "Chinese"]).pack(side="left")
+        ttk.Label(o2, text="Real pictures", font=big).pack(side="left", padx=(24, 8))
+        ttk.Combobox(o2, textvariable=self.pics, state="readonly", width=6, font=big,
+                     values=["Off", "Some", "Lots"]).pack(side="left")
+        ttk.Combobox(o2, textvariable=self.pic_style, state="readonly", width=34,
+                     values=list(PIC_STYLES.values())).pack(side="left", padx=6)
+        self._build_easy_more(f)
+
+        b = ttk.Frame(f)
+        b.pack(fill="x", pady=10)
+        ttk.Button(b, text="🎬  Make my video", style="Huge.TButton", command=self.make_all).pack(side="left")
+        ttk.Button(b, text="＋ Add to queue", command=self.easy_queue).pack(side="left", padx=(12, 0))
+        ttk.Button(b, text="Stop", style="Danger.TButton", command=self.stop).pack(side="left", padx=12)
+        ttk.Button(b, text="📂  Open my video", command=self.open_video).pack(side="left", padx=(10, 0))
+        ttk.Button(b, text="📝  YouTube description", command=self.open_desc).pack(side="left", padx=(10, 0))
+        self.easy_step = tk.StringVar(value="")
+        ttk.Label(f, textvariable=self.easy_step, font=(theme.FAMILY, 12)).pack(anchor="w", pady=(4, 4))
+        self.easy_bar = ttk.Progressbar(f, mode="determinate", maximum=1000)
+        self.easy_bar.pack(fill="x")
+        ttk.Label(f, text="That's it. The other tabs are optional: edit scenes, more voices, the look and render "
+                          "settings.\nThe first video takes longer: the AI writer and the voice download once.",
+                  style="Sub.TLabel").pack(anchor="w", pady=(16, 0))
+        self._fmt_changed()
+
+    def _build_easy_more(self, f):
+        holder = ttk.Frame(f)
+        holder.pack(fill="x")
+        more = ttk.Frame(f, padding=(0, 4, 0, 4))
+        btn = ttk.Button(holder, text="More options ▾", style="Small.TButton")
+        btn.pack(anchor="w", pady=(2, 2))
+        state = {"open": False}
+
+        def toggle():
+            state["open"] = not state["open"]
+            if state["open"]:
+                more.pack(fill="x", after=holder)
+            else:
+                more.pack_forget()
+            btn.configure(text="Fewer options ▴" if state["open"] else "More options ▾")
+            self.s["easy_more_open"] = state["open"]
+        btn.configure(command=toggle)
+        g = ttk.Frame(more)
+        g.pack(fill="x")
+
+        def lab(text, row, col):
+            ttk.Label(g, text=text).grid(row=row, column=col, sticky="w", padx=(0 if col == 0 else 24, 8), pady=3)
+        lab("Audience", 0, 0)
+        ttk.Combobox(g, textvariable=self.v["audience"], width=22, values=[
+            "curious adults", "complete beginners", "teenagers", "kids (8-12)", "students", "experts",
+            "busy professionals"]).grid(row=0, column=1, sticky="w")
+        lab("Tone", 0, 2)
+        ttk.Combobox(g, textvariable=self.v["tone"], values=TONES, width=30).grid(row=0, column=3, sticky="w")
+        from vid3d.overlay import THEMES
+        lab("Look", 1, 0)
+        ttk.Combobox(g, textvariable=self.v["theme"], values=list(THEMES), state="readonly", width=22).grid(
+            row=1, column=1, sticky="w")
+        lab("Background music", 1, 2)
+        self.music_choices = self._music_choices()
+        cur = self.s.get("music") or "none"
+        self.music_label = tk.StringVar(value=next((l for l, v in self.music_choices.items() if v == cur), cur))
+        ttk.Combobox(g, textvariable=self.music_label, values=list(self.music_choices), width=30).grid(
+            row=1, column=3, sticky="w")
+        lab("Between scenes", 2, 0)
+        ttk.Combobox(g, textvariable=self.v["transitions"], values=["whip", "fade", "cut"], state="readonly",
+                     width=22).grid(row=2, column=1, sticky="w")
+        lab("Extra instructions", 2, 2)
+        ttk.Entry(g, textvariable=self.extra, width=32).grid(row=2, column=3, sticky="w")
+        chk = ttk.Frame(g)
+        chk.grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        ttk.Checkbutton(chk, text="Camera cuts on long lines", variable=self.v["camera_cuts"]).pack(side="left")
+        ttk.Checkbutton(chk, text="Captions on the video", variable=self.v["burn_subtitles"]).pack(side="left",
+                                                                                                padx=(16, 0))
+        ttk.Checkbutton(chk, text="Thumbnail", variable=self.v["make_thumbnail"]).pack(side="left", padx=(16, 0))
+        ttk.Checkbutton(chk, text="Pictures from the Wikipedia article", variable=self.v["wiki_images"]).pack(
+            side="left", padx=(16, 0))
+        ttk.Label(chk, text="   ·  everything else is on the other tabs", foreground=theme.MUTED).pack(side="left")
+        if self.s.get("easy_more_open"):
+            toggle()
+
+    def _fmt_changed(self):
+        if self.fmt.get() == "Short only" and not self.length.get().startswith("Short"):
+            self.length.set(LENGTHS[0])
+        elif self.fmt.get() != "Short only" and self.length.get().startswith("Short"):
+            self.length.set("8 minutes")
+
+    def _music_choices(self):
+        from vid3d import studiolab, sfx
+        ch = {"No music": "none", "🎹 Studio Lab · Auto (fits the topic)": "studiolab:auto"}
+        ch.update({f"🎹 Studio Lab · {v[0]}": "studiolab:" + k for k, v in studiolab.PRESETS.items()})
+        ch.update({label: "builtin:" + k for k, label in sfx.MUSIC_TRACKS.items()})
+        return ch
+
+    def _easy_voice_id(self):
+        return self.EASY_VOICES.get(self.easy_voice.get()) or self.s.get("voice") or "kokoro:af_heart"
+
+    def _easy_kind(self, text):
+        from vid3d import sources, script
+        if self.own_script.get() and text:
+            return "script", f"✓ Your script ({script.word_count(text):,} words), read as written"
+        if sources.is_url(text):
+            return "link", "✓ Link: the video will be based on that page"
+        if script.word_count(text) > 250:
+            return "article", f"✓ Article ({script.word_count(text):,} words): the video will use its facts"
+        if text:
+            return "topic", "✓ Topic"
+        return "", ""
+
+    def _easy_detect(self):
+        self.easy_kind.set(self._easy_kind(self.easy_text.get("1.0", "end").strip())[1])
+
+    # ------------------------------------------------------------------ 1 Script
+    def _build_script_tab(self):
+        f = ttk.Frame(self.nb, padding=(20, 16))
+        self.nb.add(f, text="1  Script")
+        self.tab_script = f
+        top = ttk.LabelFrame(f, text="AI writer (Ollama)")
         top.pack(fill="x")
-        ttk.Label(top, text="What's the video about?", style="H.TLabel").pack(anchor="w")
-        modes = ttk.Frame(top)
-        modes.pack(fill="x", pady=(4, 2))
-        self.src_mode = tk.StringVar(value="topic")
-        for val, txt in (("topic", "A topic"), ("link", "A Wikipedia link or web page"),
-                         ("article", "A pasted article"), ("script", "My own script (read as written)")):
-            ttk.Radiobutton(modes, text=txt, value=val, variable=self.src_mode).pack(side="left", padx=(0, 14))
-        self.src_text = tk.Text(f, height=7, wrap="word", font=("Segoe UI", 11))
-        self.src_text.pack(fill="x", pady=4)
-        self.src_text.insert("1.0", "How the Apollo 11 Moon landing worked")
-        row = ttk.Frame(f)
-        row.pack(fill="x", pady=4)
-        ttk.Button(row, text="💡 Suggest topics", command=self.suggest).pack(side="left")
-        ttk.Label(row, text="   Format:").pack(side="left")
-        self.fmt = tk.StringVar(value=self.s.get("format_choice", "both"))
-        for val, txt in (("long", "Long video"), ("short", "Short (vertical, <60 s)"),
-                         ("both", "Long video + Shorts from it")):
-            ttk.Radiobutton(row, text=txt, value=val, variable=self.fmt).pack(side="left", padx=4)
-        ttk.Label(row, text="   Minutes:").pack(side="left")
-        self.minutes = tk.IntVar(value=int(self.s.get("minutes", 8)))
-        ttk.Spinbox(row, from_=1, to=60, width=5, textvariable=self.minutes).pack(side="left")
-        rowp = ttk.Frame(f)
-        rowp.pack(fill="x", pady=4)
-        ttk.Label(rowp, text="Real pictures:").pack(side="left")
-        self.pics = tk.StringVar(value={"off": "Off", "some": "Some", "lots": "Lots"}.get(self.s.get("pictures"), "Some"))
-        ttk.Combobox(rowp, values=["Off", "Some", "Lots"], textvariable=self.pics, state="readonly", width=6).pack(
-            side="left", padx=4)
-        ttk.Label(rowp, text="  shown").pack(side="left")
-        self.pic_style = tk.StringVar(value=PIC_STYLES.get(self.s.get("picture_style"), PIC_STYLES["mixed"]))
-        ttk.Combobox(rowp, values=list(PIC_STYLES.values()), textvariable=self.pic_style, state="readonly",
-                     width=34).pack(side="left", padx=4)
-        ttk.Label(rowp, text="  (free for monetized videos: Wikimedia Commons, NASA, Openverse, Smithsonian, Met)",
-                  foreground="#666").pack(side="left")
-        row2 = ttk.Frame(f)
-        row2.pack(fill="x", pady=4)
-        ttk.Label(row2, text="Extra instructions (optional):").pack(side="left")
-        self.extra = ttk.Entry(row2)
-        self.extra.pack(side="left", fill="x", expand=True, padx=6)
-        btns = ttk.Frame(f)
-        btns.pack(fill="x", pady=8)
-        ttk.Button(btns, text="▶  Make my video", style="Big.TButton", command=self.make_all).pack(side="left")
-        ttk.Button(btns, text="1. Write the script only", command=self.write_only).pack(side="left", padx=8)
-        ttk.Button(btns, text="2. Render the video", command=self.render).pack(side="left")
-        ttk.Button(btns, text="Stop", command=self.stop).pack(side="left", padx=8)
-        ttk.Button(btns, text="Open project…", command=self.open_project).pack(side="right")
-        ttk.Button(btns, text="Save project", command=self.save_project).pack(side="right", padx=6)
-        self.status = tk.StringVar(value="Ready. Type a topic and press Make my video.")
-        ttk.Label(f, textvariable=self.status).pack(anchor="w")
-        self.pbar = ttk.Progressbar(f, maximum=1000)
-        self.pbar.pack(fill="x", pady=4)
-        done = ttk.Frame(f)
-        done.pack(fill="x")
-        self.btn_open_video = ttk.Button(done, text="Open my video", command=self.open_video, state="disabled")
-        self.btn_open_video.pack(side="left")
-        self.btn_open_folder = ttk.Button(done, text="Open folder", command=self.open_folder, state="disabled")
-        self.btn_open_folder.pack(side="left", padx=6)
-        self.btn_desc = ttk.Button(done, text="📝 YouTube description", command=self.open_desc, state="disabled")
-        self.btn_desc.pack(side="left")
-        ttk.Button(done, text="Check for updates", command=self.update_app).pack(side="right")
-        ttk.Button(done, text="Check my setup", command=self.check_setup).pack(side="right", padx=6)
-        self.logbox = tk.Text(f, height=12, wrap="word", font=("Consolas", 9), bg="#f6f7fb")
-        self.logbox.pack(fill="both", expand=True, pady=(6, 0))
+        ttk.Label(top, text="Address").grid(row=0, column=0, sticky="w")
+        ttk.Entry(top, textvariable=self.v["ollama_url"], width=28).grid(row=0, column=1, sticky="w", padx=6)
+        ttk.Label(top, text="Model (blank = automatic)").grid(row=0, column=2, sticky="w", padx=(18, 6))
+        self.model_box = ttk.Combobox(top, textvariable=self.v["ollama_model"], width=30)
+        self.model_box.grid(row=0, column=3, sticky="w")
+        ttk.Button(top, text="⟳ List my models", style="Small.TButton", command=self.list_models).grid(
+            row=0, column=4, padx=6)
+        ttk.Label(top, text="Bigger models (e.g. qwen2.5:14b) plan richer 3D scenes.", foreground=theme.MUTED).grid(
+            row=1, column=0, columnspan=5, sticky="w", pady=(4, 0))
+        ideas = ttk.LabelFrame(f, text="Ideas")
+        ideas.pack(fill="x", pady=10)
+        ir = ttk.Frame(ideas)
+        ir.pack(fill="x")
+        ttk.Label(ir, text="Niche (optional)").pack(side="left")
+        self.niche = tk.StringVar(value=self.s.get("niche", ""))
+        ttk.Entry(ir, textvariable=self.niche, width=30).pack(side="left", padx=6)
+        ttk.Button(ir, text="💡 Suggest topics", command=self.suggest).pack(side="left")
+        ttk.Label(ir, text="Double-click an idea to use it", foreground=theme.MUTED).pack(side="right")
+        self.idea_list = tk.Listbox(ideas, height=8, activestyle="none", font=(theme.FAMILY, 10))
+        self.idea_list.pack(fill="x", pady=(6, 0))
+        self.idea_list.bind("<Double-1>", lambda e: self._use_idea())
+        self._ideas = []
+        w = ttk.LabelFrame(f, text="Write")
+        w.pack(fill="x")
+        ttk.Label(w, text="The topic, link, article or script comes from the ★ Easy tab.",
+                  foreground=theme.MUTED).pack(anchor="w")
+        wb = ttk.Frame(w)
+        wb.pack(fill="x", pady=(6, 0))
+        ttk.Button(wb, text="✍  Write the script only", style="Accent.TButton", command=self.write_only).pack(
+            side="left")
+        ttk.Button(wb, text="Next: check the scenes ›", command=lambda: self.nb.select(self.tab_scenes)).pack(
+            side="left", padx=8)
 
-    # ------------------------------------------------------------------ Edit tab
-    def _build_edit(self):
-        f = self.tab_edit
+    # ------------------------------------------------------------------ 2 Scenes
+    def _build_scenes_tab(self):
+        f = ttk.Frame(self.nb, padding=(14, 12))
+        self.nb.add(f, text="2  Scenes")
+        self.tab_scenes = f
         left = ttk.Frame(f)
         left.pack(side="left", fill="y")
         ttk.Label(left, text="Slides", style="H.TLabel").pack(anchor="w")
-        self.slide_list = tk.Listbox(left, width=42, height=30, exportselection=False, font=("Segoe UI", 9))
-        self.slide_list.pack(fill="y", expand=True)
+        self.slide_list = tk.Listbox(left, width=46, activestyle="none", font=(theme.FAMILY, 9),
+                                     exportselection=False)
+        self.slide_list.pack(fill="y", expand=True, pady=(4, 0))
         self.slide_list.bind("<<ListboxSelect>>", lambda e: self.show_slide())
         lb = ttk.Frame(left)
-        lb.pack(fill="x", pady=4)
+        lb.pack(fill="x", pady=6)
         for txt, cmd in (("＋ Add", self.add_slide), ("Delete", self.del_slide), ("▲", lambda: self.move_slide(-1)),
                          ("▼", lambda: self.move_slide(1))):
-            ttk.Button(lb, text=txt, command=cmd, width=7).pack(side="left", padx=1)
-        right = ttk.Frame(f, padding=(12, 0, 0, 0))
+            ttk.Button(lb, text=txt, command=cmd, style="Small.TButton", width=7).pack(side="left", padx=1)
+        right = ttk.Frame(f, padding=(14, 0, 0, 0))
         right.pack(side="left", fill="both", expand=True)
-        r1 = ttk.Frame(right)
+        self.canvas = tk.Label(right, background=theme.TROUGH, width=self._px(640), height=self._px(360))
+        self.canvas.pack(anchor="w")
+        info = ttk.Frame(right)
+        info.pack(fill="x", pady=(4, 6))
+        self.slide_info = tk.StringVar(value="Pick a slide, or write a script first.")
+        ttk.Label(info, textvariable=self.slide_info, foreground=theme.MUTED).pack(side="left")
+        ed = ttk.Frame(right)
+        ed.pack(fill="both", expand=True)
+        r1 = ttk.Frame(ed)
         r1.pack(fill="x")
         ttk.Label(r1, text="Section").pack(side="left")
-        self.e_section = ttk.Entry(r1, width=30)
+        self.e_section = ttk.Entry(r1, width=26)
         self.e_section.pack(side="left", padx=6)
         ttk.Label(r1, text="Headline").pack(side="left")
         self.e_caption = ttk.Entry(r1)
         self.e_caption.pack(side="left", fill="x", expand=True, padx=6)
-        ttk.Label(right, text="Narration").pack(anchor="w", pady=(6, 0))
-        self.e_narr = tk.Text(right, height=4, wrap="word", font=("Segoe UI", 10))
+        ttk.Label(ed, text="Narration").pack(anchor="w", pady=(6, 0))
+        self.e_narr = tk.Text(ed, height=3, wrap="word", font=(theme.FAMILY, 10))
         self.e_narr.pack(fill="x")
-        sc = ttk.Frame(right)
-        sc.pack(fill="x", pady=(6, 0))
-        ttk.Label(sc, text="3D scene (see the 3D kit tab for every name)").pack(side="left")
-        self.real_img = tk.BooleanVar(value=False)
-        ttk.Checkbutton(sc, text="Use a ComfyUI picture for this slide", variable=self.real_img).pack(side="right")
-        self.e_scene = tk.Text(right, height=10, wrap="none", font=("Consolas", 9))
-        self.e_scene.pack(fill="x")
-        pr = ttk.Frame(right)
+        sc = ttk.Frame(ed)
+        sc.pack(fill="both", expand=True, pady=(6, 0))
+        self.e_scene = tk.Text(sc, height=7, wrap="none", font=(theme.MONO, 9))
+        self.e_scene.pack(side="left", fill="both", expand=True)
+        ttk.Label(sc, text=SCENE_HELP, foreground=theme.MUTED, wraplength=self._px(300), justify="left",
+                  font=(theme.FAMILY, 8)).pack(side="left", padx=8, anchor="n")
+        pr = ttk.Frame(ed)
         pr.pack(fill="x", pady=(6, 0))
-        ttk.Label(pr, text="Real picture search (blank = none)").pack(side="left")
-        self.e_photo = ttk.Entry(pr)
-        self.e_photo.pack(side="left", fill="x", expand=True, padx=6)
+        ttk.Label(pr, text="Real picture search").pack(side="left")
+        self.e_photo = ttk.Entry(pr, width=34)
+        self.e_photo.pack(side="left", padx=6)
         self.photo_info = tk.StringVar(value="")
-        ttk.Label(pr, textvariable=self.photo_info, foreground="#666").pack(side="left")
-        b = ttk.Frame(right)
-        b.pack(fill="x", pady=4)
-        ttk.Button(b, text="Apply changes", command=self.apply_slide).pack(side="left")
-        ttk.Button(b, text="👁 Preview frame", command=self.preview_slide).pack(side="left", padx=6)
-        ttk.Button(b, text="New scene idea (AI)", command=self.rescene).pack(side="left")
+        ttk.Label(pr, textvariable=self.photo_info, foreground=theme.OK).pack(side="left")
+        self.real_img = tk.BooleanVar(value=False)
+        ttk.Checkbutton(pr, text="ComfyUI picture for this slide", variable=self.real_img).pack(side="right")
+        b = ttk.Frame(ed)
+        b.pack(fill="x", pady=6)
+        ttk.Button(b, text="✓ Apply", style="Accent.TButton", command=self.apply_slide).pack(side="left")
+        ttk.Button(b, text="👁 Preview", command=self.preview_slide).pack(side="left", padx=6)
+        ttk.Button(b, text="✨ New scene idea (AI)", command=self.rescene).pack(side="left")
         ttk.Button(b, text="Guess from words", command=self.guess_scene).pack(side="left", padx=6)
         ttk.Button(b, text="▶ Hear it", command=self.hear_slide).pack(side="left")
-        self.prev_label = ttk.Label(right)
-        self.prev_label.pack(pady=6)
+        ttk.Button(b, text="🗂 Storyboard", command=self.open_storyboard).pack(side="right")
 
-    # ------------------------------------------------------------------ Voice tab
-    def _build_voice(self):
-        from vid3d import tts, studiolab, sfx, voicefx
-        f = self.tab_voice
-        ttk.Label(f, text="Narrator voice", style="H.TLabel").grid(row=0, column=0, sticky="w")
+    # ------------------------------------------------------------------ 3 Voice
+    def _build_voice_tab(self):
+        from vid3d import tts, voicefx
+        f = ttk.Frame(self.nb, padding=(20, 16))
+        self.nb.add(f, text="3  Voice")
+        vf = ttk.LabelFrame(f, text="Narrator")
+        vf.pack(fill="x")
         self.voice_choices = tts.local_voice_choices()
         for prov in tts.CLOUD:
             c = (self.s.get("cloud") or {}).get(prov) or {}
-            if all(c.get(k) for k in tts.CLOUD[prov]["needs"]):
-                if prov == "openai":
-                    self.voice_choices += [(f"openai:{v}", f"{v.title()} · OpenAI") for v in tts.OPENAI_VOICES]
-        self.voice_choices.append(("silent", "Silent (timing only, fast tests)"))
-        labels = [l for _, l in self.voice_choices]
-        self.voice_var = tk.StringVar(value=self._voice_label(self.s.get("voice")))
-        cb = ttk.Combobox(f, values=labels, textvariable=self.voice_var, width=60, state="readonly")
-        cb.grid(row=0, column=1, sticky="w", padx=6, pady=4)
-        ttk.Button(f, text="▶ Preview", command=self.preview_voice).grid(row=0, column=2)
-        ttk.Label(f, text="Style").grid(row=1, column=0, sticky="w")
-        self.style_var = tk.StringVar(value=tts.STYLES.get(self.s.get("voice_style"), tts.STYLES["natural"])["name"])
-        ttk.Combobox(f, values=[v["name"] for v in tts.STYLES.values()], textvariable=self.style_var,
-                     state="readonly", width=30).grid(row=1, column=1, sticky="w", padx=6, pady=4)
-        ttk.Label(f, text="Speed").grid(row=2, column=0, sticky="w")
-        self.speed_var = tk.DoubleVar(value=float(self.s.get("tts_speed", 1.0)))
-        ttk.Spinbox(f, from_=0.7, to=1.4, increment=0.05, textvariable=self.speed_var, width=6).grid(
-            row=2, column=1, sticky="w", padx=6)
-        ttk.Label(f, text="Voice polish").grid(row=3, column=0, sticky="w")
-        self.polish_var = tk.StringVar(value=voicefx.PRESETS.get(self.s.get("voice_polish", "clean")))
-        ttk.Combobox(f, values=list(voicefx.PRESETS.values()), textvariable=self.polish_var, state="readonly",
-                     width=40).grid(row=3, column=1, sticky="w", padx=6, pady=4)
-        ttk.Separator(f).grid(row=4, column=0, columnspan=3, sticky="ew", pady=10)
-        ttk.Label(f, text="Background music", style="H.TLabel").grid(row=5, column=0, sticky="w")
-        self.music_choices = [("none", "No music")]
-        self.music_choices += [(f"builtin:{k}", v) for k, v in sfx.MUSIC_TRACKS.items()]
-        self.music_choices += [("studiolab:auto", "🎹 Studio Lab · Auto (fits the topic)")]
-        self.music_choices += [(f"studiolab:{k}", f"🎹 Studio Lab · {v[0]}") for k, v in studiolab.PRESETS.items()]
-        self.music_var = tk.StringVar(value=dict(self.music_choices).get(self.s.get("music"), "Built-in: Calm pad"))
-        ttk.Combobox(f, values=[l for _, l in self.music_choices], textvariable=self.music_var, state="readonly",
-                     width=45).grid(row=5, column=1, sticky="w", padx=6)
-        ttk.Button(f, text="Use my own file…", command=self.pick_music).grid(row=5, column=2)
-        ttk.Label(f, text="Music volume").grid(row=6, column=0, sticky="w")
-        self.mvol = tk.DoubleVar(value=float(self.s.get("music_volume", 0.1)))
-        ttk.Scale(f, from_=0, to=0.3, variable=self.mvol, length=200).grid(row=6, column=1, sticky="w", padx=6)
-        ttk.Label(f, text="Sound effects").grid(row=7, column=0, sticky="w")
-        self.sfx_var = tk.StringVar(value=self.s.get("sfx", "subtle"))
-        ttk.Combobox(f, values=["off", "subtle"], textvariable=self.sfx_var, state="readonly", width=10).grid(
-            row=7, column=1, sticky="w", padx=6, pady=4)
-        ttk.Separator(f).grid(row=8, column=0, columnspan=3, sticky="ew", pady=10)
-        ttk.Label(f, text="Premium voices (your own key)", style="H.TLabel").grid(row=9, column=0, sticky="w")
+            if prov == "openai" and all(c.get(k) for k in tts.CLOUD[prov]["needs"]):
+                self.voice_choices += [(f"openai:{v}", f"{v.title()} · OpenAI") for v in tts.OPENAI_VOICES]
+        self.voice_choices.append(("silent", "Silent (timing only, for fast tests)"))
+        self.voice_var = tk.StringVar(value=dict(self.voice_choices).get(self.s.get("voice"),
+                                                                         self.voice_choices[0][1]))
+        ttk.Label(vf, text="Voice").grid(row=0, column=0, sticky="w")
+        ttk.Combobox(vf, values=[l for _, l in self.voice_choices], textvariable=self.voice_var, width=60,
+                     state="readonly", height=24).grid(row=0, column=1, sticky="w", padx=6, pady=3)
+        ttk.Button(vf, text="▶ Preview", command=lambda: self._speak(
+            "Hello! This is how your 3D explainer video will sound.", self._voice_id())).grid(row=0, column=2)
+        ttk.Label(vf, text="(★ = best. On the ★ Easy tab, pick \"the voice chosen in the Voice tab\" to use this "
+                           "one.)", foreground=theme.MUTED).grid(row=1, column=1, sticky="w", padx=6)
+        self.style_names = {k: d["name"] for k, d in tts.STYLES.items()}
+        self.style_var = tk.StringVar(value=self.style_names.get(self.s.get("voice_style", "documentary"),
+                                                                 "Natural"))
+        ttk.Label(vf, text="Reading style").grid(row=2, column=0, sticky="w")
+        ttk.Combobox(vf, textvariable=self.style_var, values=list(self.style_names.values()), state="readonly",
+                     width=24).grid(row=2, column=1, sticky="w", padx=6, pady=3)
+        ttk.Label(vf, text="Speed").grid(row=3, column=0, sticky="w")
+        spf = ttk.Frame(vf)
+        spf.grid(row=3, column=1, sticky="w", padx=6)
+        ttk.Scale(spf, from_=0.75, to=1.4, variable=self.v["tts_speed"], length=200).pack(side="left")
+        spl = ttk.Label(spf, width=6)
+        spl.pack(side="left", padx=6)
+        self.v["tts_speed"].trace_add("write", lambda *a: spl.configure(text=f"{self.v['tts_speed'].get():.2f}×"))
+        spl.configure(text=f"{self.v['tts_speed'].get():.2f}×")
+        self.polish_names = dict(voicefx.PRESETS)
+        self.polish_var = tk.StringVar(value=self.polish_names.get(self.s.get("voice_polish", "clean")))
+        ttk.Label(vf, text="Voice polish").grid(row=4, column=0, sticky="w")
+        ttk.Combobox(vf, textvariable=self.polish_var, values=list(self.polish_names.values()), state="readonly",
+                     width=40).grid(row=4, column=1, sticky="w", padx=6, pady=3)
+        ck = ttk.Frame(vf)
+        ck.grid(row=5, column=1, sticky="w", padx=6, pady=(4, 0))
+        ttk.Checkbutton(ck, text="Narrator reading (numbers, dates, pauses)", variable=self.v["smart_reading"]).pack(
+            side="left")
+        ttk.Checkbutton(ck, text="Smart pacing", variable=self.v["smart_pacing"]).pack(side="left", padx=(16, 0))
+        ttk.Checkbutton(ck, text="Emphasis", variable=self.v["emphasis"]).pack(side="left", padx=(16, 0))
+
+        pk = ttk.LabelFrame(f, text="Premium voices (your own key)")
+        pk.pack(fill="x", pady=10)
         self.key_vars = {}
-        r = 10
+        r = 0
         for prov, info in tts.CLOUD.items():
             for need in info["needs"]:
-                ttk.Label(f, text=f"{info['name']} {need}").grid(row=r, column=0, sticky="w")
-                v = tk.StringVar(value=((self.s.get("cloud") or {}).get(prov) or {}).get(need, ""))
-                ttk.Entry(f, textvariable=v, width=50, show="•" if need == "key" else "").grid(
+                ttk.Label(pk, text=f"{info['name']} {need}").grid(row=r, column=0, sticky="w")
+                var = tk.StringVar(value=((self.s.get("cloud") or {}).get(prov) or {}).get(need, ""))
+                ttk.Entry(pk, textvariable=var, width=50, show="•" if need == "key" else "").grid(
                     row=r, column=1, sticky="w", padx=6, pady=2)
-                self.key_vars[(prov, need)] = v
+                if need == "key":
+                    ttk.Button(pk, text="Get a key", style="Small.TButton",
+                               command=lambda u=info["link"]: webbrowser.open(u)).grid(row=r, column=2)
+                self.key_vars[(prov, need)] = var
                 r += 1
-        ttk.Label(f, text="Add a key, press Save settings, then restart the app to see those voices.").grid(
-            row=r, column=1, sticky="w")
-        ttk.Button(f, text="Save settings", command=self.save_all).grid(row=r + 1, column=1, sticky="w", pady=8)
+        ttk.Label(pk, text="Add a key, then restart the app to see those voices in the list.",
+                  foreground=theme.MUTED).grid(row=r, column=1, sticky="w")
 
-    def _voice_label(self, vid):
-        return dict(self.voice_choices).get(vid, self.voice_choices[0][1])
+        pr = ttk.LabelFrame(f, text="Pronunciations  (one per line:  word = how to say it)")
+        pr.pack(fill="both", expand=True)
+        self.pron_box = tk.Text(pr, height=5, wrap="none", font=(theme.MONO, 10))
+        self.pron_box.pack(fill="both", expand=True)
+        self.pron_box.insert("1.0", "\n".join(f"{k} = {v}" for k, v in (self.s.get("pronunciations") or {}).items()))
 
-    # ------------------------------------------------------------------ Settings tab
-    def _build_settings(self):
+    def _voice_id(self):
+        return next((v for v, l in self.voice_choices if l == self.voice_var.get()), self.s.get("voice"))
+
+    # ------------------------------------------------------------------ 4 Look
+    def _build_look_tab(self):
         from vid3d.overlay import THEMES
-        f = self.tab_settings
-        self.v = {}
+        f = ttk.Frame(self.nb, padding=(20, 16))
+        self.nb.add(f, text="4  Look")
+        cols = ttk.Frame(f)
+        cols.pack(fill="both", expand=True)
+        a = ttk.Frame(cols)
+        a.pack(side="left", fill="both", expand=True)
+        b = ttk.Frame(cols, padding=(18, 0, 0, 0))
+        b.pack(side="left", fill="both", expand=True)
 
-        def row(r, label, key, kind="entry", values=None, width=30):
-            ttk.Label(f, text=label).grid(row=r, column=0, sticky="w", pady=3)
-            if kind == "check":
-                var = tk.BooleanVar(value=bool(self.s.get(key)))
-                ttk.Checkbutton(f, variable=var).grid(row=r, column=1, sticky="w")
-            elif kind == "combo":
-                var = tk.StringVar(value=str(self.s.get(key)))
-                ttk.Combobox(f, values=values, textvariable=var, width=width).grid(row=r, column=1, sticky="w",
-                                                                                    padx=6)
-            else:
-                var = tk.StringVar(value=str(self.s.get(key, "")))
-                ttk.Entry(f, textvariable=var, width=width).grid(row=r, column=1, sticky="w", padx=6)
-            self.v[key] = var
-        ttk.Label(f, text="AI writer (Ollama)", style="H.TLabel").grid(row=0, column=0, sticky="w")
-        row(1, "Ollama address", "ollama_url")
-        row(2, "Model (blank = pick automatically)", "ollama_model", "combo", [], 34)
-        ttk.Button(f, text="List my models", command=self.list_models).grid(row=2, column=2, sticky="w")
-        row(3, "Audience", "audience", width=40)
-        row(4, "Tone", "tone", width=40)
-        row(5, "Language", "language", "combo", ["English", "Spanish", "French", "German", "Italian", "Portuguese",
-                                                 "Hindi", "Dutch", "Polish", "Russian", "Turkish", "Chinese"])
-        ttk.Label(f, text="Video", style="H.TLabel").grid(row=6, column=0, sticky="w", pady=(10, 0))
-        row(7, "Resolution", "resolution", "combo", ["720p", "1080p", "1440p"], 10)
-        row(8, "Frames per second", "fps", "combo", ["24", "30", "60"], 10)
-        row(9, "Quality (draft = fast tests)", "quality", "combo", ["draft", "good", "high"], 10)
-        row(10, "Look", "theme", "combo", list(THEMES.keys()), 10)
-        row(11, "CPU cores to use (0 = automatic)", "workers", width=6)
-        row(12, "Encoder", "encoder", "combo", ["auto", "nvenc", "x264"], 10)
-        row(13, "Short length (seconds)", "short_seconds", width=6)
-        row(14, "Shorts made from a long video", "shorts_count", width=6)
-        row(15, "Burn subtitles into the video", "burn_subtitles", "check")
-        row(16, "Channel name in the corner", "watermark", width=30)
-        ttk.Label(f, text="Real pictures", style="H.TLabel").grid(row=0, column=3, sticky="w", padx=(30, 0))
-        col = 3
+        def row(parent, r, label, widget):
+            ttk.Label(parent, text=label).grid(row=r, column=0, sticky="w", pady=3)
+            widget.grid(row=r, column=1, sticky="w", padx=6, pady=3)
+        lk = ttk.LabelFrame(a, text="Text on screen")
+        lk.pack(fill="x")
+        row(lk, 0, "Headlines and labels", ttk.Combobox(lk, textvariable=self.v["theme"], values=list(THEMES),
+                                                        state="readonly", width=14))
+        row(lk, 1, "Channel name in the corner", ttk.Entry(lk, textvariable=self.v["watermark"], width=26))
+        ttk.Checkbutton(lk, text="Captions burned into the video", variable=self.v["burn_subtitles"]).grid(
+            row=2, column=1, sticky="w", padx=6)
+        mu = ttk.LabelFrame(a, text="Music and sound")
+        mu.pack(fill="x", pady=10)
+        row(mu, 0, "Background music", ttk.Combobox(mu, textvariable=self.music_label, values=list(
+            self.music_choices), width=34))
+        ttk.Button(mu, text="Use my own file…", style="Small.TButton", command=self.pick_music).grid(row=0, column=2)
+        row(mu, 1, "Music volume", ttk.Scale(mu, from_=0, to=0.3, variable=self.v["music_volume"], length=200))
+        ttk.Checkbutton(mu, text="Music gets quieter while the narrator talks", variable=self.v["duck_music"]).grid(
+            row=2, column=1, sticky="w", padx=6)
+        row(mu, 3, "Sound effects", ttk.Combobox(mu, textvariable=self.v["sfx"], values=["off", "subtle"],
+                                                 state="readonly", width=10))
+        row(mu, 4, "Studio Lab folder", ttk.Entry(mu, textvariable=self.v["studiolab_path"], width=34))
+        ttk.Button(mu, text="Browse…", style="Small.TButton",
+                   command=lambda: self._browse("studiolab_path", folder=True)).grid(row=4, column=2)
+        pc = ttk.LabelFrame(a, text="Real pictures (free for monetized videos)")
+        pc.pack(fill="x")
+        row(pc, 0, "How many", ttk.Combobox(pc, textvariable=self.pics, values=["Off", "Some", "Lots"],
+                                            state="readonly", width=8))
+        row(pc, 1, "Shown", ttk.Combobox(pc, textvariable=self.pic_style, values=list(PIC_STYLES.values()),
+                                         state="readonly", width=34))
+        for r, (key, text) in enumerate((("wiki_images", "Pictures from the topic's Wikipedia article"),
+                                         ("credits_on_screen", "Credit in the corner of each picture"),
+                                         ("photo_people", "Allow pictures of people"),
+                                         ("photo_allow_sa", "Also allow CC BY-SA pictures")), start=2):
+            ttk.Checkbutton(pc, text=text, variable=self.v[key]).grid(row=r, column=1, sticky="w", padx=6)
+        src = ttk.Frame(pc)
+        src.grid(row=6, column=1, sticky="w", padx=6)
+        for key, text in (("src_nasa", "NASA"), ("src_openverse", "Openverse"), ("src_met", "The Met"),
+                          ("src_smithsonian", "Smithsonian")):
+            ttk.Checkbutton(src, text=text, variable=self.v[key]).pack(side="left", padx=(0, 10))
+        row(pc, 7, "Smithsonian key (free)", ttk.Entry(pc, textvariable=self.v["si_api_key"], width=26))
 
-        def row2(r, label, key, kind="check", width=30):
-            ttk.Label(f, text=label).grid(row=r, column=col, sticky="w", padx=(30, 0), pady=3)
-            if kind == "check":
-                var = tk.BooleanVar(value=bool(self.s.get(key)))
-                ttk.Checkbutton(f, variable=var).grid(row=r, column=col + 1, sticky="w")
-            else:
-                var = tk.StringVar(value=str(self.s.get(key, "")))
-                ttk.Entry(f, textvariable=var, width=width).grid(row=r, column=col + 1, sticky="w", padx=6)
-            self.v[key] = var
-        row2(1, "Pictures from the topic's Wikipedia article", "wiki_images")
-        row2(2, "Credit in the corner of each picture", "credits_on_screen")
-        row2(3, "Allow pictures of people", "photo_people")
-        row2(4, "Also allow CC BY-SA pictures", "photo_allow_sa")
-        row2(5, "Search NASA Image Library", "src_nasa")
-        row2(6, "Search Openverse", "src_openverse")
-        row2(7, "Search The Met (artworks)", "src_met")
-        row2(8, "Search the Smithsonian", "src_smithsonian")
-        row2(9, "Smithsonian key (free, api.data.gov)", "si_api_key", "entry", 24)
-        ttk.Label(f, text="Animation", style="H.TLabel").grid(row=10, column=3, sticky="w", padx=(30, 0),
-                                                              pady=(10, 0))
-        ttk.Label(f, text="Renderer").grid(row=11, column=3, sticky="w", padx=(30, 0))
-        self.v["renderer"] = tk.StringVar(value=self.s.get("renderer", "auto"))
-        ttk.Combobox(f, values=["auto", "gpu", "cpu"], textvariable=self.v["renderer"], width=8,
-                     state="readonly").grid(row=11, column=4, sticky="w", padx=6)
-        ttk.Label(f, text="Between scenes").grid(row=12, column=3, sticky="w", padx=(30, 0))
-        self.v["transitions"] = tk.StringVar(value=self.s.get("transitions", "whip"))
-        ttk.Combobox(f, values=["whip", "fade", "cut"], textvariable=self.v["transitions"], width=8,
-                     state="readonly").grid(row=12, column=4, sticky="w", padx=6)
-        row2(13, "Camera cuts on long lines", "camera_cuts")
-        ttk.Label(f, text="3D models (free CC0)", style="H.TLabel").grid(row=14, column=3, sticky="w",
-                                                                        padx=(30, 0), pady=(10, 0))
-        mb = ttk.Frame(f)
-        mb.grid(row=15, column=3, columnspan=2, sticky="w", padx=(30, 0))
-        ttk.Button(mb, text="Open my models folder", command=self.open_models).pack(side="left")
-        ttk.Button(mb, text="Rescan", command=self.rescan_models).pack(side="left", padx=4)
+        md = ttk.LabelFrame(b, text="3D models (free CC0)")
+        md.pack(fill="x")
+        mb = ttk.Frame(md)
+        mb.pack(fill="x")
+        ttk.Button(mb, text="📂 Open my models folder", command=self.open_models).pack(side="left")
+        ttk.Button(mb, text="⟳ Rescan", command=self.rescan_models).pack(side="left", padx=4)
         ttk.Button(mb, text="Get free packs…", command=self.model_sites).pack(side="left")
         self.models_info = tk.StringVar(value="")
-        ttk.Label(f, textvariable=self.models_info, foreground="#666").grid(row=16, column=3, columnspan=2,
-                                                                           sticky="w", padx=(30, 0))
-        row2(17, "Search Poly Pizza for missing objects", "models_online")
-        row2(18, "Poly Pizza API key (free)", "polypizza_key", "entry", 24)
-        row2(19, "Also allow CC-BY models (credited)", "models_allow_ccby")
-        ttk.Label(f, text="ComfyUI (optional: AI pictures for slides the 3D kit can't show)",
-                  style="H.TLabel").grid(row=17, column=0, columnspan=3, sticky="w", pady=(10, 0))
-        row(18, "Use ComfyUI for", "comfy_mode", "combo", ["off", "flagged", "all"], 10)
-        row(19, "ComfyUI address", "comfy_url")
-        row(20, "Text-to-image workflow (API .json)", "comfy_workflow", width=50)
-        ttk.Button(f, text="Browse…", command=lambda: self._browse("comfy_workflow")).grid(row=20, column=2)
-        row(21, "Studio Lab folder (blank = find it)", "studiolab_path", width=50)
-        ttk.Button(f, text="Browse…", command=lambda: self._browse("studiolab_path", folder=True)).grid(
-            row=21, column=2)
-        ttk.Button(f, text="Save settings", command=self.save_all).grid(row=22, column=1, sticky="w", pady=10)
+        ttk.Label(md, textvariable=self.models_info, foreground=theme.MUTED).pack(anchor="w", pady=(4, 0))
+        ttk.Checkbutton(md, text="Search Poly Pizza for objects the kit doesn't have",
+                        variable=self.v["models_online"]).pack(anchor="w")
+        pz = ttk.Frame(md)
+        pz.pack(fill="x")
+        ttk.Label(pz, text="Poly Pizza API key (free)").pack(side="left")
+        ttk.Entry(pz, textvariable=self.v["polypizza_key"], width=26, show="•").pack(side="left", padx=6)
+        ttk.Button(pz, text="Get a key", style="Small.TButton",
+                   command=lambda: webbrowser.open("https://poly.pizza/settings/api")).pack(side="left")
+        ttk.Checkbutton(md, text="Also allow CC-BY models (credited in the description)",
+                        variable=self.v["models_allow_ccby"]).pack(anchor="w")
+        kit = ttk.LabelFrame(b, text="3D kit: every scene type, place, object, action, camera and effect")
+        kit.pack(fill="both", expand=True, pady=(10, 0))
+        t = tk.Text(kit, wrap="word", font=(theme.FAMILY, 9), height=12)
+        t.pack(fill="both", expand=True)
+        self._fill_kit(t)
 
+    def _fill_kit(self, t):
+        from vid3d import models, envs, scenes, particles
+        t.insert("end", "SCENE TYPES\n")
+        for k, v in scenes.TYPES.items():
+            t.insert("end", f"  {k}: {v}\n")
+        t.insert("end", "\nENVIRONMENTS (\"env\")\n")
+        for k, v in envs.ENVS.items():
+            t.insert("end", f"  {k}: {v[1]}\n")
+        t.insert("end", f"\nOBJECTS (\"model\") — {len(models.MODELS)} built in, plus your models3d folder\n")
+        for k, v in sorted(models.MODELS.items()):
+            t.insert("end", f"  {k}: {v[1]}\n")
+        t.insert("end", "\nWHERE: " + ", ".join(scenes.WHERE) + "\n")
+        t.insert("end", "ACTION: " + ", ".join(scenes.ACTIONS) + "\n")
+        t.insert("end", "CAMERA: " + ", ".join(scenes.CAMERAS) + "\n")
+        t.insert("end", "\nEFFECTS (on an object: \"effect\": \"smoke\"; whole scene: \"effects\": [\"rain\"])\n")
+        for k, v in particles.EFFECTS.items():
+            t.insert("end", f"  {k}: {v}\n")
+        t.insert("end", '\nExample:\n{"type": "world", "env": "moon", "camera": "orbit", "objects": [\n'
+                        '  {"model": "lander", "where": "center"},\n'
+                        '  {"model": "astronaut", "where": "left", "action": "walk_to", "to": "flag", '
+                        '"label": "Buzz Aldrin"},\n  {"model": "flag", "where": "right"}]}\n')
+        t.configure(state="disabled")
+
+    # ------------------------------------------------------------------ 5 Render
+    def _build_render_tab(self):
+        f = ttk.Frame(self.nb, padding=(20, 16))
+        self.nb.add(f, text="5  Render")
+        self.tab_render = f
+        top = ttk.Frame(f)
+        top.pack(fill="x")
+        vid = ttk.LabelFrame(top, text="Video")
+        vid.pack(side="left", fill="both", expand=True)
+
+        def row(parent, r, label, widget, note=""):
+            ttk.Label(parent, text=label).grid(row=r, column=0, sticky="w", pady=2)
+            widget.grid(row=r, column=1, sticky="w", padx=6, pady=2)
+            if note:
+                ttk.Label(parent, text=note, foreground=theme.MUTED).grid(row=r, column=2, sticky="w")
+        row(vid, 0, "Resolution", ttk.Combobox(vid, textvariable=self.v["resolution"],
+                                               values=["720p", "1080p", "1440p"], state="readonly", width=10))
+        row(vid, 1, "Frames per second", ttk.Combobox(vid, textvariable=self.v["fps"], values=["24", "30", "60"],
+                                                      state="readonly", width=10))
+        row(vid, 2, "Quality", ttk.Combobox(vid, textvariable=self.v["quality"], values=["draft", "good", "high"],
+                                            state="readonly", width=10), "draft = fast tests")
+        row(vid, 3, "Renderer", ttk.Combobox(vid, textvariable=self.v["renderer"], values=["auto", "gpu", "cpu"],
+                                             state="readonly", width=10), "auto = graphics card if it works")
+        row(vid, 4, "Encoder", ttk.Combobox(vid, textvariable=self.v["encoder"], values=["auto", "nvenc", "x264"],
+                                            state="readonly", width=10))
+        row(vid, 5, "Cores to use", ttk.Entry(vid, textvariable=self.v["workers"], width=6), "0 = automatic")
+        row(vid, 6, "Between scenes", ttk.Combobox(vid, textvariable=self.v["transitions"],
+                                                   values=["whip", "fade", "cut"], state="readonly", width=10))
+        ttk.Checkbutton(vid, text="Camera cuts on long lines", variable=self.v["camera_cuts"]).grid(
+            row=7, column=1, sticky="w", padx=6)
+        ex = ttk.LabelFrame(top, text="Extras", padding=10)
+        ex.pack(side="left", fill="both", expand=True, padx=12)
+        ttk.Checkbutton(ex, text="Thumbnail", variable=self.v["make_thumbnail"]).grid(row=0, column=0, sticky="w")
+        ttk.Checkbutton(ex, text="Shorts cut from the long video", variable=self.v["make_shorts"]).grid(
+            row=1, column=0, sticky="w")
+        row(ex, 2, "How many Shorts", ttk.Entry(ex, textvariable=self.v["shorts_count"], width=6))
+        row(ex, 3, "Short length (s)", ttk.Entry(ex, textvariable=self.v["short_seconds"], width=6))
+        cu = ttk.LabelFrame(top, text="ComfyUI (optional)")
+        cu.pack(side="left", fill="both", expand=True)
+        row(cu, 0, "Use it for", ttk.Combobox(cu, textvariable=self.v["comfy_mode"], values=["off", "flagged", "all"],
+                                              state="readonly", width=10), "flagged = slides you tick")
+        row(cu, 1, "Address", ttk.Entry(cu, textvariable=self.v["comfy_url"], width=24))
+        row(cu, 2, "Workflow (API .json)", ttk.Entry(cu, textvariable=self.v["comfy_workflow"], width=24))
+        ttk.Button(cu, text="Browse…", style="Small.TButton", command=lambda: self._browse("comfy_workflow")).grid(
+            row=2, column=2)
+        row(cu, 3, "ComfyUI folder", ttk.Entry(cu, textvariable=self.v["comfy_dir"], width=24))
+        b = ttk.Frame(f)
+        b.pack(fill="x", pady=10)
+        ttk.Button(b, text="🎞  Render the video", style="Big.TButton", command=self.render).pack(side="left")
+        ttk.Button(b, text="Stop", style="Danger.TButton", command=self.stop).pack(side="left", padx=8)
+        ttk.Button(b, text="📂 Open output folder", command=self.open_folder).pack(side="right")
+        ttk.Button(b, text="▶ Open my video", command=self.open_video).pack(side="right", padx=6)
+        self.logbox = tk.Text(f, height=18, state="disabled", wrap="word", font=(theme.MONO, 9),
+                              background=theme.LOG_BG, foreground="#d6d9e6", insertbackground="#d6d9e6",
+                              highlightthickness=0)
+        self.logbox.pack(fill="both", expand=True)
+
+    # ------------------------------------------------------------------ Batch
+    def _build_batch_tab(self):
+        f = ttk.Frame(self.nb, padding=(20, 16))
+        self.nb.add(f, text="Batch")
+        self.tab_batch = f
+        ttk.Label(f, text="Queue many videos and let them make one after another (for example overnight).",
+                  style="Sub.TLabel").pack(anchor="w")
+        self.queue = list(self.s.get("queue") or [])
+        self.queue_list = tk.Listbox(f, height=14, activestyle="none", font=(theme.FAMILY, 10))
+        self.queue_list.pack(fill="both", expand=True, pady=8)
+        b = ttk.Frame(f)
+        b.pack(fill="x")
+        ttk.Button(b, text="＋ Add topics (one per line)…", command=self.add_topics).pack(side="left")
+        ttk.Button(b, text="Remove", command=self.remove_queued).pack(side="left", padx=6)
+        ttk.Button(b, text="Clear", command=self.clear_queue).pack(side="left")
+        ttk.Button(b, text="▶ Make them all", style="Accent.TButton", command=self.run_queue).pack(side="right")
+        self._refresh_queue()
+
+    # ------------------------------------------------------------------ plumbing
+    def collect(self):
+        s = self.s
+        for k, var in self.v.items():
+            try:
+                val = var.get()
+            except Exception:
+                continue
+            if k in ("fps", "workers", "shorts_count", "short_seconds"):
+                try:
+                    val = int(float(val))
+                except (TypeError, ValueError):
+                    val = s.get(k)
+            s[k] = val
+        if hasattr(self, "voice_choices"):
+            s["voice"] = self._voice_id()
+        if hasattr(self, "style_var"):
+            s["voice_style"] = next((k for k, v in self.style_names.items() if v == self.style_var.get()), "natural")
+        if hasattr(self, "polish_var"):
+            s["voice_polish"] = next((k for k, v in self.polish_names.items() if v == self.polish_var.get()), "clean")
+        mv = self.music_label.get()
+        s["music"] = self.music_choices.get(mv) or (mv if os.path.isfile(mv) else "none")
+        s["music_volume"] = round(float(self.v["music_volume"].get()), 3)
+        s["tts_speed"] = round(float(self.v["tts_speed"].get()), 2)
+        if hasattr(self, "key_vars"):
+            cloud = s.get("cloud") or {}
+            for (prov, need), var in self.key_vars.items():
+                cloud.setdefault(prov, {})[need] = var.get().strip()
+            s["cloud"] = cloud
+        if hasattr(self, "pron_box"):
+            table = {}
+            for line in self.pron_box.get("1.0", "end").splitlines():
+                if "=" in line:
+                    a, b = line.split("=", 1)
+                    if a.strip() and b.strip():
+                        table[a.strip()] = b.strip()
+            s["pronunciations"] = table
+        s["pictures"] = self.pics.get().lower()
+        s["picture_style"] = next((k for k, v in PIC_STYLES.items() if v == self.pic_style.get()), "mixed")
+        s["format_choice"] = self.fmt.get()
+        s["length_choice"] = self.length.get()
+        s["easy_voice"] = self.easy_voice.get()
+        s["niche"] = self.niche.get() if hasattr(self, "niche") else s.get("niche", "")
+        s["queue"] = self.queue if hasattr(self, "queue") else s.get("queue", [])
+        L = self.length.get()
+        s["minutes"] = int(L.split()[0]) if L[:1].isdigit() else s.get("minutes", 8)
+        return s
+
+    def save_settings(self):
+        self.collect()
+        try:
+            with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.s, f, indent=2)
+        except OSError as e:
+            self.log(f"Couldn't save settings: {e}")
+
+    def log(self, msg):
+        self.q.put(("log", str(msg)))
+
+    def progress(self, frac, msg=None):
+        self.q.put(("progress", (frac, msg)))
+
+    def run_bg(self, label, fn, done=None, quiet=False):
+        if self.busy:
+            if not quiet:
+                messagebox.showinfo("Busy", "Something is already running. Stop it first or wait.")
+            return
+        self.busy = True
+        self.cancel_flag.clear()
+        self.status.set(label + "…")
+        self.easy_step.set(label + "…")
+        self.pbar["value"] = 0
+        self.easy_bar["value"] = 0
+        self.collect()
+
+        def work():
+            try:
+                res = fn()
+                self.q.put(("done", (done, res)))
+            except Exception as e:
+                from vid3d.pipeline import Cancelled as PC
+                if isinstance(e, (Cancelled, PC)) or "Cancelled" in str(e):
+                    self.q.put(("log", "Stopped."))
+                else:
+                    self.q.put(("log", "ERROR: " + str(e)))
+                    self.q.put(("log", traceback.format_exc(limit=3)))
+                    self.q.put(("error", str(e)))
+                    try:
+                        with open(os.path.join(APP_DIR, "crash.log"), "a", encoding="utf-8") as fh:
+                            fh.write(traceback.format_exc() + "\n")
+                    except OSError:
+                        pass
+                self.q.put(("done", (None, None)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def run_side(self, fn, done=None):
+        def work():
+            try:
+                res = fn()
+                if done:
+                    self.q.put(("call", lambda: done(res)))
+            except Exception as e:
+                self.q.put(("log", "ERROR: " + str(e)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _poll(self):
+        try:
+            while True:
+                kind, val = self.q.get_nowait()
+                if kind == "log":
+                    self.logbox.configure(state="normal")
+                    self.logbox.insert("end", val + "\n")
+                    self.logbox.see("end")
+                    self.logbox.configure(state="disabled")
+                    first = val.splitlines()[0][:140] if val else ""
+                    self.status.set(first)
+                    if first and not first.startswith(("  ", "Traceback")):
+                        self.easy_step.set(first)
+                elif kind == "progress":
+                    frac, msg = val
+                    self.pbar["value"] = self.easy_bar["value"] = int(max(0, min(1, frac)) * 1000)
+                    if msg:
+                        self.status.set(msg)
+                elif kind == "error":
+                    messagebox.showerror("3D Explainer", val[:800])
+                elif kind == "done":
+                    self.busy = False
+                    cb, res = val
+                    if cb:
+                        cb(res)
+                    if self.status.get().endswith("…"):
+                        self.status.set("Ready")
+                elif kind == "call":
+                    val()
+        except queue.Empty:
+            pass
+        self.after(100, self._poll)
+
+    def stop(self):
+        self.cancel_flag.set()
+        self.log("Stopping after the current step…")
+
+    def _cancel(self):
+        return self.cancel_flag.is_set()
+
+    def _prog(self, x):
+        self.progress(x)
+
+    def on_close(self):
+        self.save_settings()
+        if self.project:
+            self.save_project(quiet=True)
+        self.destroy()
+
+    def toggle_dark(self):
+        if not messagebox.askyesno("Dark mode", f"Switch to {'light' if theme.DARK else 'dark'} mode? "
+                                                "The app restarts (your project is saved first)."):
+            return
+        self.s["dark_mode"] = not theme.DARK
+        self.save_settings()
+        if self.project:
+            self.save_project(quiet=True)
+        self.destroy()
+        from vid3d import updater
+        updater.restart()
+
+    def _browse(self, key, folder=False):
+        p = filedialog.askdirectory() if folder else filedialog.askopenfilename(filetypes=[("Workflow", "*.json")])
+        if p:
+            self.v[key].set(p)
+
+    def pick_music(self):
+        p = filedialog.askopenfilename(filetypes=[("Audio", "*.mp3 *.wav *.m4a *.ogg *.flac")])
+        if p:
+            self.music_label.set(p)
+
+    # ------------------------------------------------------------------ writing + rendering
+    def _llm(self):
+        from vid3d.script import Ollama
+        llm = Ollama(self.s.get("ollama_url", "http://localhost:11434"))
+        llm.auto_model(self.s.get("ollama_model", ""), self.log, self._cancel)
+        return llm
+
+    def _write(self, text=None):
+        from vid3d import script, sources
+        text = (text if text is not None else self.easy_text.get("1.0", "end")).strip()
+        if not text:
+            raise RuntimeError("Type a topic, paste an article or a link on the ★ Easy tab first.")
+        kind = self._easy_kind(text)[0]
+        short = self.fmt.get() == "Short only"
+        llm = self._llm()
+        self.log(f"AI writer: {llm.model}")
+        if kind == "script":
+            first = text.split("\n", 1)[0]
+            title = first[:80] if len(first.split()) <= 12 else "My video"
+            return script.project_from_text(llm, text, title, self.log, self._cancel, True, short)
+        source, topic = None, text
+        if kind in ("link", "article"):
+            self.log("Reading the source…")
+            source = sources.load_source(text)
+            topic = source["title"]
+        extra = self.extra.get().strip()
+        if short:
+            return script.generate_short(llm, topic + (f" ({extra})" if extra else ""),
+                                         int(self.s.get("short_seconds", 50)), log=self.log, cancel=self._cancel,
+                                         source=source, language=self.s.get("language"))
+        L = self.length.get()
+        minutes = int(L.split()[0]) if L[:1].isdigit() else 8
+        return script.generate_project(llm, topic, minutes, self.s.get("audience"), self.s.get("tone"), extra,
+                                       self.log, self._prog, self._cancel, source, self.s.get("language", "English"))
+
+    def write_only(self):
+        def done(p):
+            if p:
+                self.set_project(p)
+                self.save_project(quiet=True)
+                self.log("Script ready. Check the scenes in 2 Scenes, then render.")
+                self.nb.select(self.tab_scenes)
+        self.run_bg("Writing the script", self._write, done)
+
+    def make_all(self):
+        voice = self._easy_voice_id() if self.easy_voice.get() in self.EASY_VOICES else None
+
+        def job():
+            p = self._write()
+            self.q.put(("call", lambda: self.set_project(p)))
+            self._save_project_file(p)
+            return self._render(p, voice)
+        self.run_bg("Making your video", job, self._render_done)
+
+    def render(self):
+        if not self.project:
+            messagebox.showinfo("3D Explainer", "Write a script first (or open a project).")
+            return
+        self.apply_slide(quiet=True)
+        p = copy.deepcopy(self.project)
+        voice = self._easy_voice_id() if self.easy_voice.get() in self.EASY_VOICES else None
+        self.run_bg("Rendering", lambda: self._render(p, voice), self._render_done)
+
+    def _render(self, p, voice=None):
+        from vid3d.pipeline import render_project, slugify
+        from vid3d.script import finish
+        finish(p["slides"])
+        s = dict(self.s)
+        if voice:
+            s["voice"] = voice
+        fmt = self.fmt.get()
+        if fmt == "Long video only":
+            s["make_shorts"] = False
+        elif fmt == "Long video + Shorts":
+            s["make_shorts"] = True
+        out = os.path.join(OUTPUT, slugify(p.get("title", "video")))
+        return render_project(p, s, out, self.log, self._prog, self._cancel)
+
+    def _render_done(self, res):
+        if not res:
+            return
+        self.last_result = res
+        n = len(res.get("shorts") or [])
+        msg = f"✓ Done!  {os.path.basename(res['video'])}" + (f"  + {n} Shorts" if n else "")
+        self.status.set(msg)
+        self.easy_step.set(msg)
+        self.progress(1.0)
+
+    def open_video(self):
+        if self.last_result:
+            open_path(self.last_result["video"])
+        else:
+            self.open_folder()
+
+    def open_folder(self):
+        p = os.path.dirname(self.last_result["video"]) if self.last_result else OUTPUT
+        os.makedirs(p, exist_ok=True)
+        open_path(p)
+
+    def open_desc(self):
+        if self.last_result:
+            open_path(self.last_result["description"])
+        else:
+            messagebox.showinfo("YouTube description", "The description is written when a video is made.")
+
+    def _speak(self, text, voice=None):
+        settings = copy.deepcopy(self.collect())
+        if voice:
+            settings["voice"] = voice
+
+        def work():
+            from vid3d import tts
+            out = os.path.join(tempfile.gettempdir(), "explainer3d_preview.wav")
+            tts.preview(settings, text, out, self.log)
+            return out
+        self.run_bg("Making a voice preview", work, lambda p: p and play_wav(p))
+
+    # ------------------------------------------------------------------ ideas
+    def easy_idea(self):
+        cached = getattr(self, "_easy_ideas", [])
+
+        def work():
+            import random
+            if not cached:
+                from vid3d import script
+                cached.extend(script.suggest_topics(self._llm(), self.niche.get().strip(), 12, self.log,
+                                                    self._cancel, self.fmt.get() == "Short only"))
+            random.shuffle(cached)
+            return cached.pop() if cached else None
+
+        def done(idea):
+            self._easy_ideas = cached
+            if idea:
+                self.easy_text.delete("1.0", "end")
+                self.easy_text.insert("1.0", idea["title"])
+                self._easy_detect()
+        self.run_bg("Thinking of an idea", work, done)
+
+    def suggest(self):
+        niche = self.niche.get().strip() if hasattr(self, "niche") else ""
+
+        def job():
+            from vid3d import script
+            return script.suggest_topics(self._llm(), niche[:120], 12, self.log, self._cancel,
+                                         self.fmt.get() == "Short only")
+
+        def done(topics):
+            self._ideas = topics or []
+            self.idea_list.delete(0, "end")
+            for t in self._ideas:
+                self.idea_list.insert("end", t["title"] + (f"  —  {t['hook']}" if t["hook"] else ""))
+            self.nb.select(self.tab_script)
+        self.run_bg("Suggesting topics", job, done)
+
+    def _use_idea(self):
+        sel = self.idea_list.curselection()
+        if sel and sel[0] < len(self._ideas):
+            self.own_script.set(False)
+            self.easy_text.delete("1.0", "end")
+            self.easy_text.insert("1.0", self._ideas[sel[0]]["title"])
+            self._easy_detect()
+            self.nb.select(self.tab_easy)
+
+    def list_models(self):
+        def job():
+            from vid3d.script import Ollama
+            llm = Ollama(self.s.get("ollama_url", "http://localhost:11434"))
+            llm.ensure_running(self.log)
+            return llm.list_models()
+
+        def done(ms):
+            self.model_box.configure(values=ms or [])
+            self.log("Models: " + (", ".join(ms) if ms else "none yet (one downloads automatically)"))
+        self.run_bg("Listing models", job, done)
+
+    # ------------------------------------------------------------------ setup / updates / storyboard
+    def check_setup(self):
+        def job():
+            import time
+            from vid3d import ffmpeg_util, engine, lib3d
+            from vid3d.script import Ollama
+            from vid3d.frames import preview
+            self.log("ffmpeg: " + ffmpeg_util.ffmpeg_exe())
+            self.log("NVIDIA encoder: " + ("yes" if ffmpeg_util.nvenc_available() else "no (CPU encoding)"))
+            self.log("Ollama: " + ("running" if Ollama(self.s.get("ollama_url")).is_up() else
+                                   "not running (it starts when needed)"))
+            engine.set_backend(self.s.get("renderer", "auto"))
+            engine.BACKEND["failed"] = ""
+            preview({"env": "studio", "objects": [{"model": "cube"}]}, None, 320, 180)
+            t = time.time()
+            preview({"env": "moon", "objects": [{"model": "lander"}, {"model": "astronaut", "where": "left"}]},
+                    None, 960, 540)
+            if engine.BACKEND["last"] == "gpu":
+                self.log(f"3D drawing: graphics card ✓ {engine.BACKEND['info']} ({time.time() - t:.2f} s per frame)")
+            else:
+                self.log(f"3D drawing: CPU ({time.time() - t:.2f} s per frame)"
+                         + (f" — graphics card not used: {engine.BACKEND['failed'][:200]}"
+                            if engine.BACKEND["failed"] else ""))
+            self.log(f"3D model library: {lib3d.count()} models  ·  CPU cores: {os.cpu_count()}")
+            return True
+        self.nb.select(self.tab_render)
+        self.run_bg("Checking your setup", job)
+
+    def check_updates(self, quiet=False):
+        def job():
+            from vid3d import updater
+            new, changed = updater.check(REPO)
+            if not changed:
+                if not quiet:
+                    self.log("You have the newest version.")
+                return None
+            return new
+
+        def done(new):
+            if not new:
+                return
+            if messagebox.askyesno("Update available", f"A new version is ready:\n\n{new.get('message', '')}\n\n"
+                                                       "Update now? (the app restarts)"):
+                def apply():
+                    from vid3d import updater
+                    updater.apply_update(REPO, log=self.log)
+                    return True
+
+                def restart(ok):
+                    if ok:
+                        self.save_settings()
+                        from vid3d import updater
+                        updater.restart()
+                self.run_bg("Updating", apply, restart)
+        self.run_bg("Checking for updates", job, done, quiet=quiet)
+
+    def open_storyboard(self):
+        if not self.project or not self.project.get("slides"):
+            messagebox.showinfo("Storyboard", "Make or open a project first.")
+            return
+        self.apply_slide(quiet=True)
+        proj = copy.deepcopy(self.project)
+
+        def work():
+            from vid3d import storyboard
+            return storyboard.make(proj, self.s.get("theme", "Clean"), cols=4,
+                                   progress=lambda x: self.progress(x, "Drawing the storyboard…"),
+                                   cancel=self._cancel, vertical=proj.get("format") == "short")
+        self.run_bg("Drawing the storyboard", work, lambda r: r and self._storyboard_window(*r, proj))
+
+    def _storyboard_window(self, sheet, boxes, flagged, proj):
+        from PIL import ImageTk
+        win = tk.Toplevel(self)
+        win.title(f"Storyboard — {proj.get('title', '')}")
+        win.geometry(self._scaled(1180, 760))
+        head = ttk.Frame(win, padding=(14, 12, 14, 6))
+        head.pack(fill="x")
+        n = len(proj.get("slides") or [])
+        mins = sum(len((s.get("narration") or "").split()) for s in proj.get("slides") or []) / 150
+        ttk.Label(head, text=f"{n} slides  ·  about {mins:.0f} min", style="H.TLabel").pack(side="left")
+        ttk.Label(head, text=(f"   ⚠ {flagged} slide(s) flagged in orange" if flagged else "   ✓ nothing flagged")
+                  + "   ·   click a slide to open it", foreground=theme.MUTED).pack(side="left")
+        outer = ttk.Frame(win)
+        outer.pack(fill="both", expand=True, padx=14, pady=(0, 14))
+        cv = tk.Canvas(outer, highlightthickness=0, background=theme.SHEET_BG)
+        sb = ttk.Scrollbar(outer, orient="vertical", command=cv.yview)
+        cv.configure(yscrollcommand=sb.set)
+        cv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        state = {"img": None, "scale": 1.0}
+
+        def redraw(e=None):
+            w = max(300, cv.winfo_width())
+            k = min(1.0, w / sheet.width)
+            state["scale"] = k
+            im = sheet.resize((int(sheet.width * k), int(sheet.height * k)))
+            state["img"] = ImageTk.PhotoImage(im)
+            cv.delete("all")
+            cv.create_image(0, 0, image=state["img"], anchor="nw")
+            cv.configure(scrollregion=(0, 0, im.width, im.height))
+
+        def click(e):
+            x, y = cv.canvasx(e.x) / state["scale"], cv.canvasy(e.y) / state["scale"]
+            for i, (x0, y0, x1, y1) in boxes:
+                if x0 <= x <= x1 and y0 <= y <= y1:
+                    self.slide_list.selection_clear(0, "end")
+                    self.slide_list.selection_set(i)
+                    self.slide_list.see(i)
+                    self.show_slide()
+                    self.nb.select(self.tab_scenes)
+                    self.lift()
+                    break
+        cv.bind("<Configure>", redraw)
+        cv.bind("<Button-1>", click)
+        cv.bind("<MouseWheel>", lambda e: cv.yview_scroll(int(-e.delta / 120), "units"))
+
+    # ------------------------------------------------------------------ 3D models
     def open_models(self):
         from vid3d import lib3d
         os.makedirs(lib3d.FOLDER, exist_ok=True)
@@ -389,7 +1287,7 @@ class App(tk.Tk):
         def done(n):
             self.models_info.set(f"{n} models in your library")
             self.log(f"3D model library: {n} models")
-        self.run_bg(job, done)
+        self.run_bg("Scanning your 3D models", job, done)
 
     def model_sites(self):
         if messagebox.askyesno("Free 3D models", "Open the free CC0 model sites?\n\nKenney, Quaternius and Poly Pizza "
@@ -400,321 +1298,32 @@ class App(tk.Tk):
                 webbrowser.open(u)
             self.open_models()
 
-    def _browse(self, key, folder=False):
-        p = filedialog.askdirectory() if folder else filedialog.askopenfilename(filetypes=[("Workflow", "*.json")])
-        if p:
-            self.v[key].set(p)
-
-    # ------------------------------------------------------------------ 3D kit tab
-    def _build_kit(self):
-        from vid3d import models, envs, scenes
-        t = tk.Text(self.tab_kit, wrap="word", font=("Segoe UI", 10))
-        t.pack(fill="both", expand=True)
-        t.insert("end", "Everything the AI writer (and you, in Edit scenes) can put in a 3D scene.\n\n")
-        t.insert("end", "SCENE TYPES\n")
-        for k, v in scenes.TYPES.items():
-            t.insert("end", f"  {k}: {v}\n")
-        t.insert("end", "\nENVIRONMENTS (\"env\")\n")
-        for k, v in envs.ENVS.items():
-            t.insert("end", f"  {k}: {v[1]}\n")
-        t.insert("end", f"\nOBJECTS (\"model\") — {len(models.MODELS)}\n")
-        for k, v in sorted(models.MODELS.items()):
-            t.insert("end", f"  {k}: {v[1]}\n")
-        t.insert("end", "\nWHERE: " + ", ".join(scenes.WHERE) + "\n")
-        t.insert("end", "ACTION: " + ", ".join(scenes.ACTIONS) + "\n")
-        t.insert("end", "CAMERA: " + ", ".join(scenes.CAMERAS) + "\n")
-        from vid3d import particles
-        t.insert("end", "\nEFFECTS (on an object: \"effect\": \"smoke\"; for the whole scene: \"effects\": [\"rain\"])\n")
-        for k, v in particles.EFFECTS.items():
-            t.insert("end", f"  {k}: {v}\n")
-        t.insert("end", '\nPeople can interact: {"model": "scientist", "action": "walk_to", "to": "astronaut"}, '
-                        '"point_at", "talk", "look_at", "wave". 3D words: {"model": "text", "text": "1969"}.\n'
-                        'Anything else ("giraffe", "piano") is looked up in your models3d folder (and Poly Pizza '
-                        'if turned on).\nThings appear when the narration names them.\n')
-        t.insert("end", '\nExample:\n{"type": "world", "env": "moon", "camera": "orbit", "objects": [\n'
-                        '  {"model": "lander", "where": "center"},\n'
-                        '  {"model": "astronaut", "where": "left", "action": "walk", "label": "Neil Armstrong"},\n'
-                        '  {"model": "flag", "where": "right"}]}\n')
-        t.configure(state="disabled")
-
-    # ------------------------------------------------------------------ settings plumbing
-    def collect(self):
-        from vid3d import tts, voicefx
-        s = self.s
-        for k, var in self.v.items():
-            val = var.get()
-            if k in ("fps", "workers", "shorts_count", "short_seconds"):
-                try:
-                    val = int(float(val))
-                except ValueError:
-                    val = s.get(k)
-            s[k] = val
-        s["voice"] = next((v for v, l in self.voice_choices if l == self.voice_var.get()), s.get("voice"))
-        s["voice_style"] = next((k for k, v in tts.STYLES.items() if v["name"] == self.style_var.get()), "natural")
-        s["tts_speed"] = float(self.speed_var.get())
-        s["voice_polish"] = next((k for k, v in voicefx.PRESETS.items() if v == self.polish_var.get()), "clean")
-        mv = self.music_var.get()
-        s["music"] = next((k for k, l in self.music_choices if l == mv), mv if os.path.isfile(mv) else "none")
-        s["music_volume"] = round(float(self.mvol.get()), 3)
-        s["sfx"] = self.sfx_var.get()
-        cloud = s.get("cloud") or {}
-        for (prov, need), var in self.key_vars.items():
-            cloud.setdefault(prov, {})[need] = var.get().strip()
-        s["cloud"] = cloud
-        s["minutes"] = int(self.minutes.get())
-        s["pictures"] = self.pics.get().lower()
-        s["picture_style"] = next((k for k, v in PIC_STYLES.items() if v == self.pic_style.get()), "mixed")
-        s["format_choice"] = self.fmt.get()
-        return s
-
-    def save_all(self):
-        save_settings(self.collect())
-        self.log("Settings saved.")
-
-    def pick_music(self):
-        p = filedialog.askopenfilename(filetypes=[("Audio", "*.mp3 *.wav *.m4a *.ogg *.flac")])
-        if p:
-            self.music_var.set(p)
-
-    # ------------------------------------------------------------------ threading helpers
-    def log(self, msg):
-        self.q.put(("log", str(msg)))
-
-    def _poll(self):
-        try:
-            while True:
-                kind, val = self.q.get_nowait()
-                if kind == "log":
-                    self.logbox.insert("end", val + "\n")
-                    self.logbox.see("end")
-                    self.status.set(val[:140])
-                elif kind == "prog":
-                    self.pbar["value"] = val * 1000
-                elif kind == "call":
-                    val()
-        except queue.Empty:
-            pass
-        self.after(100, self._poll)
-
-    def run_bg(self, fn, done=None):
-        if self.busy:
-            messagebox.showinfo("3D Explainer", "Still working on the last job. Press Stop first if you want.")
-            return
-        self.busy = True
-        self.cancel_flag = False
-        self.collect()
-
-        def worker():
-            try:
-                res = fn()
-                if done:
-                    self.q.put(("call", lambda: done(res)))
-            except Exception as e:
-                from vid3d.pipeline import Cancelled
-                if isinstance(e, Cancelled) or "Cancelled" in str(e):
-                    self.log("Stopped.")
-                else:
-                    self.log("⚠ " + str(e))
-                    with open(os.path.join(APP_DIR, "crash.log"), "a", encoding="utf-8") as f:
-                        f.write(traceback.format_exc() + "\n")
-            finally:
-                self.busy = False
-        threading.Thread(target=worker, daemon=True).start()
-
-    def stop(self):
-        self.cancel_flag = True
-        self.log("Stopping after the current step…")
-
-    def _cancel(self):
-        return self.cancel_flag
-
-    def _prog(self, x):
-        self.q.put(("prog", x))
-
-    # ------------------------------------------------------------------ actions
-    def _llm(self):
-        from vid3d.script import Ollama
-        llm = Ollama(self.s.get("ollama_url", "http://localhost:11434"))
-        llm.auto_model(self.s.get("ollama_model", ""), self.log, self._cancel)
-        return llm
-
-    def _write(self):
-        from vid3d import script, sources
-        text = self.src_text.get("1.0", "end").strip()
-        if not text:
-            raise RuntimeError("Type a topic, paste an article or a link first.")
-        mode = self.src_mode.get()
-        fmt = self.fmt.get()
-        llm = self._llm()
-        self.log(f"AI writer: {llm.model}")
-        if mode == "script":
-            title = text.split("\n", 1)[0][:80] if len(text.split("\n", 1)[0].split()) <= 12 else "My video"
-            return script.project_from_text(llm, text, title, self.log, self._cancel, True, fmt == "short")
-        source = None
-        topic = text
-        if mode in ("link", "article"):
-            self.log("Reading the source…")
-            source = sources.load_source(text)
-            topic = source["title"]
-            extra = self.extra.get().strip()
-            if extra:
-                topic += f" (focus: {extra})"
-        if fmt == "short":
-            return script.generate_short(llm, topic, int(self.s.get("short_seconds", 50)), log=self.log,
-                                         cancel=self._cancel, source=source, language=self.s.get("language"))
-        return script.generate_project(llm, topic, int(self.minutes.get()), self.s.get("audience"),
-                                       self.s.get("tone"), self.extra.get().strip(), self.log, self._prog,
-                                       self._cancel, source, self.s.get("language", "English"))
-
-    def write_only(self):
-        def done(p):
-            self.set_project(p)
-            self.save_project(quiet=True)
-            self.log("Script ready. Check the scenes in 'Edit scenes', then press Render.")
-            self.nb.select(self.tab_edit)
-        self.run_bg(self._write, done)
-
-    def make_all(self):
-        def job():
-            p = self._write()
-            self.q.put(("call", lambda: self.set_project(p)))
-            self._save_project_file(p)
-            return self._render(p)
-        self.run_bg(job, self._render_done)
-
-    def render(self):
-        if not self.project:
-            messagebox.showinfo("3D Explainer", "Write a script first (or open a project).")
-            return
-        self.apply_slide(quiet=True)
-        p = copy.deepcopy(self.project)
-        self.run_bg(lambda: self._render(p), self._render_done)
-
-    def _render(self, p):
-        from vid3d.pipeline import render_project, slugify
-        from vid3d.script import finish
-        finish(p["slides"])
-        s = dict(self.s)
-        if self.fmt.get() == "long":
-            s["make_shorts"] = False
-        elif self.fmt.get() == "both":
-            s["make_shorts"] = True
-        out = os.path.join(OUTPUT, slugify(p.get("title", "video")))
-        return render_project(p, s, out, self.log, self._prog, self._cancel)
-
-    def _render_done(self, res):
-        self.last_result = res
-        for b in (self.btn_open_video, self.btn_open_folder, self.btn_desc):
-            b.configure(state="normal")
-        n = len(res.get("shorts") or [])
-        self.status.set(f"Done! {os.path.basename(res['video'])}" + (f" + {n} Shorts" if n else ""))
-        self._prog(1.0)
-
-    def open_video(self):
-        if self.last_result:
-            open_path(self.last_result["video"])
-
-    def open_folder(self):
-        if self.last_result:
-            open_path(os.path.dirname(self.last_result["video"]))
-
-    def open_desc(self):
-        if self.last_result:
-            open_path(self.last_result["description"])
-
-    def suggest(self):
-        niche = self.src_text.get("1.0", "end").strip() if self.src_mode.get() == "topic" else ""
-
-        def job():
-            from vid3d import script
-            return script.suggest_topics(self._llm(), niche[:120], 12, self.log, self._cancel, self.fmt.get() == "short")
-
-        def done(topics):
-            win = tk.Toplevel(self)
-            win.title("Pick a topic")
-            lb = tk.Listbox(win, width=90, height=14, font=("Segoe UI", 10))
-            lb.pack(padx=10, pady=10)
-            for t in topics:
-                lb.insert("end", t["title"] + (f"  —  {t['hook']}" if t["hook"] else ""))
-
-            def use(_=None):
-                sel = lb.curselection()
-                if sel:
-                    self.src_mode.set("topic")
-                    self.src_text.delete("1.0", "end")
-                    self.src_text.insert("1.0", topics[sel[0]]["title"])
-                    win.destroy()
-            lb.bind("<Double-1>", use)
-            ttk.Button(win, text="Use this topic", command=use).pack(pady=(0, 10))
-        self.run_bg(job, done)
-
-    def list_models(self):
-        def job():
-            from vid3d.script import Ollama
-            llm = Ollama(self.s.get("ollama_url", "http://localhost:11434"))
-            llm.ensure_running(self.log)
-            return llm.list_models()
-
-        def done(ms):
-            for w in self.tab_settings.grid_slaves(row=2, column=1):
-                w.configure(values=ms)
-            self.log("Models: " + (", ".join(ms) or "none yet (one downloads automatically)"))
-        self.run_bg(job, done)
-
-    def check_setup(self):
-        def job():
-            from vid3d import ffmpeg_util
-            from vid3d.script import Ollama
-            self.log("ffmpeg: " + ffmpeg_util.ffmpeg_exe())
-            self.log("NVIDIA encoder: " + ("yes" if ffmpeg_util.nvenc_available() else "no (CPU encoding)"))
-            llm = Ollama(self.s.get("ollama_url"))
-            self.log("Ollama: " + ("running" if llm.is_up() else "not running (it starts when needed)"))
-            from vid3d.frames import preview
-            from vid3d import engine, lib3d
-            import time
-            engine.set_backend(self.s.get("renderer", "auto"))
-            engine.BACKEND["failed"] = ""
-            preview({"env": "studio", "objects": [{"model": "cube"}]}, None, 320, 180)
-            t = time.time()
-            preview({"env": "moon", "objects": [{"model": "lander"}, {"model": "astronaut", "where": "left"}]},
-                    None, 960, 540)
-            if engine.BACKEND["last"] == "gpu":
-                self.log(f"3D drawing: graphics card ✓ {engine.BACKEND['info']} ({time.time() - t:.2f} s per frame)")
-            else:
-                self.log(f"3D drawing: CPU ({time.time() - t:.2f} s per frame)"
-                         + (f" — graphics card not used: {engine.BACKEND['failed'][:200]}"
-                            if engine.BACKEND["failed"] else ""))
-            self.log(f"3D model library: {lib3d.count()} models")
-            self.log(f"CPU cores: {os.cpu_count()}")
-        self.run_bg(job)
-
-    def update_app(self):
-        def job():
-            from vid3d import updater
-            new, changed = updater.check(REPO)
-            if not changed:
-                self.log("You have the newest version.")
-                return False
-            self.log(f"Updating to: {new['message']}")
-            updater.apply_update(REPO, log=self.log)
-            return True
-
-        def done(changed):
-            if changed and messagebox.askyesno("3D Explainer", "Updated. Restart now?"):
-                from vid3d import updater
-                updater.restart()
-        self.run_bg(job, done)
-
     # ------------------------------------------------------------------ projects
+    def new_project(self):
+        if self.project and not messagebox.askyesno("New project", "Start a new, empty project? (the current one "
+                                                                   "is saved first)"):
+            return
+        if self.project:
+            self.save_project(quiet=True)
+        self.set_project({"title": "My video", "format": "long", "slides": []})
+        self.project_path = None
+
+    def load_sample(self):
+        if os.path.isfile(SAMPLE):
+            self.load_project(SAMPLE)
+            self.project_path = None
+
     def set_project(self, p):
         self.project = p
+        self.sel = None
+        self.title_var.set(p.get("title") or "(untitled)")
         self.refresh_list()
         if p.get("slides"):
             self.slide_list.selection_clear(0, "end")
             self.slide_list.selection_set(0)
             self.show_slide()
         if p.get("format") == "short":
-            self.fmt.set("short")
+            self.fmt.set("Short only")
 
     def _save_project_file(self, p):
         from vid3d.pipeline import slugify
@@ -722,6 +1331,7 @@ class App(tk.Tk):
         path = os.path.join(PROJECTS, slugify(p.get("title", "video")) + ".json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump(p, f, indent=2, ensure_ascii=False)
+        self.s["last_project"] = path
         return path
 
     def save_project(self, quiet=False):
@@ -736,17 +1346,22 @@ class App(tk.Tk):
         p = filedialog.askopenfilename(initialdir=PROJECTS if os.path.isdir(PROJECTS) else APP_DIR,
                                        filetypes=[("Project", "*.json")])
         if p:
-            with open(p, encoding="utf-8") as f:
-                self.set_project(json.load(f))
-            self.project_path = p
-            self.log(f"Opened {p}")
+            self.load_project(p)
+
+    def load_project(self, p):
+        with open(p, encoding="utf-8") as f:
+            self.set_project(json.load(f))
+        self.project_path = p
+        self.log(f"Opened {os.path.basename(p)}")
 
     def refresh_list(self):
         self.slide_list.delete(0, "end")
         for i, sl in enumerate((self.project or {}).get("slides", [])):
-            kind = (sl.get("scene") or {}).get("type", "world")
-            env = (sl.get("scene") or {}).get("env", "")
-            self.slide_list.insert("end", f"{i + 1:>3}. [{kind}{'/' + env if env and kind == 'world' else ''}] "
+            sc = sl.get("scene") or {}
+            kind = sc.get("type", "world")
+            env = sc.get("env", "")
+            pic = " 📷" if sl.get("photo_query") or (sl.get("photo") or {}).get("_path") else ""
+            self.slide_list.insert("end", f"{i + 1:>3}. [{kind}{'/' + env if env and kind == 'world' else ''}]{pic} "
                                           f"{sl.get('caption') or sl.get('narration', '')[:40]}")
 
     def _sel(self):
@@ -755,10 +1370,12 @@ class App(tk.Tk):
 
     def show_slide(self):
         i = self._sel()
-        if i is None or not self.project:
+        if i is None or not self.project or i >= len(self.project.get("slides", [])):
             return
+        if self.sel is not None and self.sel != i:
+            self.apply_slide(quiet=True, refresh=False)
         sl = self.project["slides"][i]
-        self._shown = i
+        self.sel = i
         for w, val in ((self.e_section, sl.get("section", "")), (self.e_caption, sl.get("caption", ""))):
             w.delete(0, "end")
             w.insert(0, val)
@@ -770,11 +1387,14 @@ class App(tk.Tk):
         self.e_photo.delete(0, "end")
         ph = sl.get("photo") or {}
         self.e_photo.insert(0, sl.get("photo_query") or ph.get("query", ""))
-        self.photo_info.set("✓ found" if ph.get("_path") else "")
+        self.photo_info.set("✓ picture found" if ph.get("_path") else "")
+        words = len(sl.get("narration", "").split())
+        self.slide_info.set(f"Slide {i + 1} of {len(self.project['slides'])}  ·  about {words / 2.5:.0f} s  ·  "
+                            "press 👁 Preview to see the 3D scene")
 
-    def apply_slide(self, quiet=False):
-        i = getattr(self, "_shown", None)
-        if i is None or not self.project or i >= len(self.project["slides"]):
+    def apply_slide(self, quiet=False, refresh=True):
+        i = self.sel
+        if i is None or not self.project or i >= len(self.project.get("slides", [])):
             return
         sl = self.project["slides"][i]
         sl["section"] = self.e_section.get().strip()
@@ -783,7 +1403,7 @@ class App(tk.Tk):
         sl["visual"] = "comfy" if self.real_img.get() else "3d"
         q = self.e_photo.get().strip()
         if q != (sl.get("photo_query") or (sl.get("photo") or {}).get("query", "")):
-            sl.pop("photo", None)  # a new search: found again when rendering
+            sl.pop("photo", None)
         sl["photo_query"] = q
         if not q:
             sl.pop("photo", None)
@@ -793,33 +1413,33 @@ class App(tk.Tk):
             if not quiet:
                 messagebox.showerror("3D Explainer", f"The scene isn't valid JSON: {e}")
             return
-        self.refresh_list()
-        self.slide_list.selection_set(i)
+        if refresh:
+            self.refresh_list()
+            self.slide_list.selection_set(i)
 
     def preview_slide(self):
         self.apply_slide()
-        i = getattr(self, "_shown", None)
+        i = self.sel
         if i is None:
             return
         sl = copy.deepcopy(self.project["slides"][i])
+        short = self.fmt.get() == "Short only" or self.project.get("format") == "short"
 
         def job():
             from vid3d.frames import preview
-            short = self.fmt.get() == "short" or self.project.get("format") == "short"
-            W, H = (360, 640) if short else (800, 450)
+            W, H = (self._px(338), self._px(600)) if short else (self._px(640), self._px(360))
             return preview(sl.get("scene") or {}, sl, W, H, theme=self.s.get("theme", "Clean"), seed=i)
 
         def done(img):
             from PIL import ImageTk
             self._preview_img = ImageTk.PhotoImage(img)
-            self.prev_label.configure(image=self._preview_img)
-        self.run_bg(job, done)
+            self.canvas.configure(image=self._preview_img, width=img.width, height=img.height)
+        self.run_bg("Drawing the preview", job, done)
 
     def guess_scene(self):
         from vid3d.scenes import guess_scene
         self.e_scene.delete("1.0", "end")
-        self.e_scene.insert("1.0", json.dumps(guess_scene(self.e_narr.get("1.0", "end"), self._sel() or 0),
-                                              indent=2))
+        self.e_scene.insert("1.0", json.dumps(guess_scene(self.e_narr.get("1.0", "end"), self.sel or 0), indent=2))
 
     def rescene(self):
         nar = self.e_narr.get("1.0", "end").strip()
@@ -835,62 +1455,114 @@ class App(tk.Tk):
                 self.e_scene.insert("1.0", json.dumps(sls[0]["scene"], indent=2, ensure_ascii=False))
                 if not self.e_caption.get().strip():
                     self.e_caption.insert(0, sls[0].get("caption", ""))
-        self.run_bg(job, done)
+        self.run_bg("Designing a new scene", job, done)
 
     def hear_slide(self):
-        text = self.e_narr.get("1.0", "end").strip()
-        self._say(text)
-
-    def preview_voice(self):
-        self._say("Hello! This is how your 3D explainer video will sound. Let's take a trip to the Moon.")
-
-    def _say(self, text):
-        def job():
-            from vid3d import tts
-            import tempfile
-            path = os.path.join(tempfile.gettempdir(), "explainer3d_preview.wav")
-            tts.preview(self.s, text, path, self.log)
-            return path
-        self.run_bg(job, open_path)
+        self._speak(self.e_narr.get("1.0", "end").strip(), self._easy_voice_id()
+                    if self.easy_voice.get() in self.EASY_VOICES else None)
 
     def add_slide(self):
         if self.project is None:
             self.project = {"title": "My video", "format": "long", "slides": []}
-        i = (self._sel() if self._sel() is not None else len(self.project["slides"]) - 1) + 1
-        self.project["slides"].insert(i, {"section": "", "narration": "New slide.", "caption": "",
+        i = (self.sel + 1) if self.sel is not None else len(self.project["slides"])
+        self.apply_slide(quiet=True)
+        self.project["slides"].insert(i, {"section": self.e_section.get().strip(), "narration": "New slide.",
+                                          "caption": "New slide",
                                           "scene": {"type": "world", "env": "studio",
                                                     "objects": [{"model": "lightbulb", "where": "center"}]}})
+        self.sel = None
         self.refresh_list()
         self.slide_list.selection_set(i)
         self.show_slide()
 
     def del_slide(self):
         i = self._sel()
-        if i is None:
+        if i is None or not self.project:
             return
         del self.project["slides"][i]
-        self._shown = None
+        self.sel = None
         self.refresh_list()
 
     def move_slide(self, d):
         i = self._sel()
-        if i is None:
+        if i is None or not self.project:
             return
         j = i + d
         sl = self.project["slides"]
         if 0 <= j < len(sl):
-            self.apply_slide(quiet=True)
+            self.apply_slide(quiet=True, refresh=False)
             sl[i], sl[j] = sl[j], sl[i]
+            self.sel = None
             self.refresh_list()
             self.slide_list.selection_set(j)
             self.show_slide()
 
-    def _close(self):
-        try:
-            save_settings(self.collect())
-        except Exception:
-            pass
-        self.destroy()
+    # ------------------------------------------------------------------ batch
+    def easy_queue(self):
+        text = self.easy_text.get("1.0", "end").strip()
+        if not text:
+            return
+        self.queue.append({"text": text, "format": self.fmt.get(), "length": self.length.get()})
+        self._refresh_queue()
+        self.log(f"Added to the queue ({len(self.queue)} waiting)")
+
+    def add_topics(self):
+        win = tk.Toplevel(self)
+        win.title("Add topics")
+        win.geometry(self._scaled(620, 420))
+        ttk.Label(win, text="One topic or link per line:", padding=(12, 10)).pack(anchor="w")
+        box = tk.Text(win, wrap="word", font=(theme.FAMILY, 11))
+        box.pack(fill="both", expand=True, padx=12)
+
+        def add():
+            for line in box.get("1.0", "end").splitlines():
+                if line.strip():
+                    self.queue.append({"text": line.strip(), "format": self.fmt.get(), "length": self.length.get()})
+            self._refresh_queue()
+            win.destroy()
+        ttk.Button(win, text="Add", style="Accent.TButton", command=add).pack(pady=10)
+
+    def remove_queued(self):
+        sel = self.queue_list.curselection()
+        if sel:
+            del self.queue[sel[0]]
+            self._refresh_queue()
+
+    def clear_queue(self):
+        self.queue.clear()
+        self._refresh_queue()
+
+    def _refresh_queue(self):
+        self.queue_list.delete(0, "end")
+        for q in self.queue:
+            self.queue_list.insert("end", f"{q['text'][:90]}   ·   {q['format']}   ·   {q['length']}")
+
+    def run_queue(self):
+        if not self.queue:
+            return
+        items = list(self.queue)
+
+        def job():
+            done = []
+            for k, it in enumerate(items):
+                if self._cancel():
+                    break
+                self.log(f"=== Batch {k + 1}/{len(items)}: {it['text'][:70]} ===")
+                self.q.put(("call", lambda it=it: (self.fmt.set(it["format"]), self.length.set(it["length"]))))
+                import time
+                time.sleep(0.3)
+                try:
+                    p = self._write(it["text"])
+                    self._save_project_file(p)
+                    done.append(self._render(p))
+                    self.q.put(("call", lambda it=it: (self.queue.remove(it) if it in self.queue else None,
+                                                       self._refresh_queue())))
+                except Exception as e:
+                    if "Cancelled" in str(e):
+                        raise
+                    self.log(f"⚠ {it['text'][:50]}: {e}")
+            return done[-1] if done else None
+        self.run_bg("Making the queued videos", job, self._render_done)
 
 
 def main():

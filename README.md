@@ -14,6 +14,20 @@ The 3D is drawn by code on your PC: on your **graphics card** when it can, with 
 
 Later versions arrive through **Check for updates** in the app.
 
+## The window
+
+It looks and works like Stick Explainer, in light or dark mode (🌙 in the top bar):
+
+- **Top bar:** New, Open, Save, Load sample, 🩺 Check my setup, 🌙 Dark / ☀ Light, 📝 Description, 🗂 Storyboard (every scene on one sheet; click one to edit it) and ⟳ Update.
+- **Status strip:** Ollama and ComfyUI (running or stopped, with Start/Stop and Free GPU buttons), whether 3D is drawn on your graphics card or the CPU, 🔇 Stop sound and ⏹ Stop current job.
+- **★ Easy:** type a topic, paste a link, an article or your own script, then pick what to make, how long, a voice, the language and pictures, and press **🎬 Make my video**. *More options* has the audience, tone, look, music and transitions.
+- **1 Script:** the Ollama model, topic ideas, and writing the script on its own.
+- **2 Scenes:** every slide with a big 3D preview. Edit the narration, headline, 3D scene and picture search, or ask the AI for a new scene.
+- **3 Voice:** every voice, reading style, speed, voice polish, premium keys and pronunciations.
+- **4 Look:** headlines and labels, music and sound, real pictures, your 3D model library, and the full 3D kit list.
+- **5 Render:** resolution, fps, quality, renderer, transitions, Shorts, ComfyUI and the log.
+- **Batch:** queue many videos and make them one after another.
+
 ## What it does
 
 - **Four ways to start:** a topic (or **💡 Suggest topics**), a Wikipedia link or any web page, a pasted article, or your own script read as written (blank lines or `## Section` start new sections).
