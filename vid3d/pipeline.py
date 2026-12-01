@@ -35,6 +35,7 @@ DEFAULTS = {
     "kinetic_3d": True,       # the most memorable line of each section: its key words land in solid 3D
     "review_scenes": False,   # approve every scene before the video is made (redo as often as you like)
     "extra_languages": [],    # also make the video in these languages (translated, re-voiced)
+    "clean_up": True,         # after a video is made: delete downloaded photos, cached clips and other leftovers
     "picture_fit": "fit",     # fit: whole picture on soft blurred edges | black: whole picture on black | fill: cropped
     "scene_style": "3d",      # 3d | mixed (2D on a screen where it explains better) | 2d (stick figures) | photos
     "photo_secs": 6,          # Photos only: about how long each photo stays before the next one
@@ -840,6 +841,82 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
     prog(1.0)
     log(f"Done in {fmt_ts(time.time() - t0)}: {out}")
     return result
+
+
+# what a finished render leaves behind that isn't needed any more (the video, Shorts, subtitles, thumbnail,
+# description, licenses and project.json always stay)
+LEFTOVER_DIRS = ("cache", "photos")
+LEFTOVER_FILES = re.compile(r"(?i)^(music_.*\.wav|.*\.part(\.mp4)?|.*\.tmp)$")
+
+
+def _tree_size(path):
+    n = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                n += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return n
+
+
+def leftovers(out_dir):
+    """Folders and files a finished render no longer needs, in out_dir and its language subfolders."""
+    found = []
+    if not os.path.isdir(out_dir):
+        return found
+    for root in [out_dir] + [os.path.join(out_dir, d) for d in sorted(os.listdir(out_dir))
+                             if os.path.isdir(os.path.join(out_dir, d)) and d not in LEFTOVER_DIRS + ("shorts",)]:
+        for d in LEFTOVER_DIRS:
+            p = os.path.join(root, d)
+            if os.path.isdir(p):
+                found.append(p)
+        for f in os.listdir(root):
+            p = os.path.join(root, f)
+            if os.path.isfile(p) and LEFTOVER_FILES.match(f):
+                found.append(p)
+    return found
+
+
+def clean_up(out_dir, log=print):
+    """Delete a finished render's downloaded photos, cached clips, voice and music pieces. Returns bytes freed.
+    Only ever touches the known leftover folders and files inside out_dir."""
+    base = os.path.realpath(out_dir)
+    freed = 0
+    for p in leftovers(out_dir):
+        rp = os.path.realpath(p)
+        if not rp.startswith(base + os.sep):
+            continue
+        try:
+            if os.path.isdir(rp):
+                n = _tree_size(rp)
+                shutil.rmtree(rp)
+            else:
+                n = os.path.getsize(rp)
+                os.remove(rp)
+            freed += n
+        except OSError as e:
+            log(f"  couldn't delete {os.path.basename(rp)}: {e.strerror or e}")
+    if freed:
+        log(f"Cleaned up {freed / 1048576:.0f} MB of downloaded photos and cached clips")
+    return freed
+
+
+def forget_photo_files(project):
+    """After a clean-up the photos are gone: keep each slide's search words (so a new render finds them again)
+    and drop the paths to the deleted files."""
+    for sl in project.get("slides", []):
+        for ph in [sl.get("photo") or {}] + list(sl.get("photos_more") or []):
+            if ph.get("_path") and not os.path.isfile(ph["_path"]):
+                if ph.get("query") and not sl.get("photo_query") and not str(ph["query"]).lower().startswith("file:"):
+                    sl["photo_query"] = ph["query"]
+        if (sl.get("photo") or {}).get("_path") and not os.path.isfile(sl["photo"]["_path"]):
+            sl.pop("photo", None)
+        if sl.get("photos_more"):
+            sl["photos_more"] = [p for p in sl["photos_more"] if os.path.isfile(p.get("_path") or "")]
+            if not sl["photos_more"]:
+                sl.pop("photos_more")
+    return project
 
 
 def scene_model_names(spec):

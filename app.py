@@ -185,7 +185,7 @@ class App(tk.Tk):
                     "src_pexels", "src_pixabay", "src_loc", "src_artic", "src_cleveland",
                     "src_smithsonian", "models_online", "models_allow_ccby", "review_pictures", "photo_captions", "smart_reading", "smart_pacing",
                     "emphasis", "check_updates_on_start", "duck_music", "depth_of_field", "variety", "motion_blur",
-                    "review_scenes", "talk_sync", "mood_lighting", "kinetic_3d"):
+                    "review_scenes", "talk_sync", "mood_lighting", "kinetic_3d", "clean_up"):
             var(key, bv)
         self.v["music_volume"] = dv(value=float(s.get("music_volume", 0.1)))
         self.v["tts_speed"] = dv(value=float(s.get("tts_speed", 1.0)))
@@ -1253,6 +1253,10 @@ class App(tk.Tk):
             row=1, column=0, sticky="w")
         row(ex, 2, "How many Shorts", ttk.Entry(ex, textvariable=self.v["shorts_count"], width=6))
         row(ex, 3, "Short length (s)", ttk.Entry(ex, textvariable=self.v["short_seconds"], width=6))
+        ttk.Checkbutton(ex, text="Delete downloaded photos and cached clips\nafter the video is made",
+                        variable=self.v["clean_up"]).grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Button(ex, text="🧹 Free up space…", style="Small.TButton", command=self.free_space).grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(4, 0))
         cu = ttk.LabelFrame(top, text="ComfyUI (optional)")
         cu.pack(side="left", fill="both", expand=True)
         row(cu, 0, "Use it for", ttk.Combobox(cu, textvariable=self.v["comfy_mode"], values=["off", "flagged", "all"],
@@ -1612,9 +1616,53 @@ class App(tk.Tk):
         res = render_project(p, s, out, self.log, self._prog, self._cancel,
                              review_pictures=self._review_pictures if s.get("review_pictures", True) else None,
                              review_scenes=self._review_scenes if s.get("review_scenes") and not draft else None)
-        if draft or not res:
-            return res
-        return self._other_languages(p, s, out, res)
+        if res and not draft:
+            res = self._other_languages(p, s, out, res)
+        if res and s.get("clean_up", True):
+            self._clean_after(p, out)
+        return res
+
+    def _clean_after(self, p, out):
+        """The video is made: delete its downloaded photos and cached clips (the video and its files stay)."""
+        from vid3d.pipeline import clean_up, forget_photo_files
+        clean_up(out, self.log)
+        forget_photo_files(p)
+        try:   # the saved project shouldn't point at deleted photos either
+            for pj in [os.path.join(out, "project.json")] + [os.path.join(out, d, "project.json")
+                                                             for d in os.listdir(out)]:
+                if os.path.isfile(pj):
+                    with open(pj, encoding="utf-8") as f:
+                        data = json.load(f)
+                    with open(pj, "w", encoding="utf-8") as f:
+                        json.dump(forget_photo_files(data), f, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def free_space(self):
+        """Render tab: delete the leftovers (photos, cached clips) of every render in the output folder."""
+        from vid3d.pipeline import leftovers, clean_up, _tree_size
+        if not os.path.isdir(OUTPUT):
+            messagebox.showinfo("Free up space", "Nothing to clean up yet.", parent=self)
+            return
+        dirs = [os.path.join(OUTPUT, d) for d in os.listdir(OUTPUT) if os.path.isdir(os.path.join(OUTPUT, d))]
+        size = sum(_tree_size(p) if os.path.isdir(p) else os.path.getsize(p) for d in dirs for p in leftovers(d))
+        if size < 1048576:
+            messagebox.showinfo("Free up space", "Nothing worth cleaning up — your videos are already tidy.",
+                                parent=self)
+            return
+        if not messagebox.askyesno("Free up space", f"Delete {size / 1048576:.0f} MB of downloaded photos and "
+                                   "cached clips from your past videos?\n\nYour videos, Shorts, subtitles, "
+                                   "thumbnails and descriptions are kept. A video you render again just takes "
+                                   "longer the first time.", parent=self):
+            return
+
+        def job():
+            return sum(clean_up(d, self.log) for d in dirs)
+
+        def done(n):
+            self.log(f"Freed {n / 1048576:.0f} MB")
+            messagebox.showinfo("Free up space", f"Freed {n / 1048576:.0f} MB.", parent=self)
+        self.run_bg("Freeing up space", job, done)
 
     def _other_languages(self, p, s, out, res):
         """The same video in each extra language: translated by the AI writer, re-voiced, re-rendered (the
