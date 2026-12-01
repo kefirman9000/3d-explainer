@@ -20,7 +20,11 @@ from . import lib3d
 
 ALLOWED_HOSTS = {"kenney.nl", "www.kenney.nl", "opengameart.org", "www.opengameart.org"}
 MAX_DOWNLOAD = 400 * 1024 * 1024
-UA = {"User-Agent": "3DExplainer/1.0 (desktop app; https://github.com/kefirman9000/3d-explainer)"}
+# a normal browser's headers: some sites turn away requests that don't look like a browser
+UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/131.0 Safari/537.36 3DExplainer/1.0",
+      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/zip,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9"}
 PACK_INFO = "_pack.json"
 
 # (id, name, author, page, what's in it, rough model count, zip file name hint)
@@ -49,6 +53,23 @@ CATALOG = [
      "Tents, tools, campfire, crates, barrels", 80, "survival-kit"),
     ("kenney-holiday", "Holiday Kit", "Kenney", "https://kenney.nl/assets/holiday-kit",
      "Christmas trees, presents, snowmen, lights", 100, "holiday-kit"),
+    ("kenney-city-industrial", "City Kit (Industrial)", "Kenney", "https://kenney.nl/assets/city-kit-industrial",
+     "Factories, warehouses, chimneys, solar and wind power", 35, "city-kit-industrial"),
+    ("kenney-train", "Train Kit", "Kenney", "https://kenney.nl/assets/train-kit",
+     "Steam and modern trains, carriages, freight cars, tracks", 45, "train-kit"),
+    ("kenney-watercraft", "Watercraft Kit", "Kenney", "https://kenney.nl/assets/watercraft-kit",
+     "Boats, ships, sailboats, buoys, docks", 45, "watercraft"),
+    ("kenney-factory", "Factory Kit", "Kenney", "https://kenney.nl/assets/factory-kit",
+     "Conveyor belts, machines, robot arms, crates", 140, "factory-kit"),
+    ("kenney-graveyard", "Graveyard Kit", "Kenney", "https://kenney.nl/assets/graveyard-kit",
+     "Graves, coffins, crypts, pumpkins, spooky trees, ghosts", 90, "graveyard-kit"),
+    ("kenney-fantasy-town", "Fantasy Town Kit", "Kenney", "https://kenney.nl/assets/fantasy-town-kit",
+     "Old-town houses, walls, market stalls, a windmill", 160, "fantasy-town-kit"),
+    ("kenney-mini-characters", "Mini Characters", "Kenney", "https://kenney.nl/assets/mini-characters",
+     "Little people of all kinds, including wheelchair users", 25, "mini-characters"),
+    ("quaternius-farm-animals", "Farm Animals", "Quaternius",
+     "https://opengameart.org/content/lowpoly-animated-farm-animal-pack", "Cow, pig, horse, sheep, llama, dog", 6,
+     ""),
     ("quaternius-food", "Low Poly Food Pack", "Quaternius", "https://opengameart.org/content/low-poly-food-pack",
      "100+ foods and drinks", 100, ""),
     ("quaternius-rpg", "Low Poly RPG Pack", "Quaternius", "https://opengameart.org/content/low-poly-rpg-pack",
@@ -69,6 +90,9 @@ CATALOG = [
      ""),
 ]
 PACKS = {p[0]: dict(zip(("id", "name", "author", "page", "about", "models", "hint"), p)) for p in CATALOG}
+# mirrors on opengameart.org whose name differs from the kenney.nl page
+for _pid, _url in {"kenney-mini-characters": "https://opengameart.org/content/mini-character-1"}.items():
+    PACKS[_pid]["mirror"] = _url
 
 
 def folder_of(pid):
@@ -97,24 +121,71 @@ def _get(url, **kw):
 
 
 def zip_links(html, base):
-    """Every .zip link on a page, absolute, on the allowed sites."""
+    """Every .zip link on a page, absolute, on the allowed sites: in href/data-* attributes, or written out in
+    the page's text or scripts (some sites put the link in a donation pop-up)."""
     out = []
-    for m in re.finditer(r"""href\s*=\s*["']([^"']+?\.zip)(?:\?[^"']*)?["']""", html or "", re.I):
-        u = urljoin(base, m.group(1).replace("&amp;", "&"))
-        if _host_ok(u) and u not in out:
-            out.append(u)
+    html = (html or "").replace("\\/", "/").replace("&amp;", "&")
+    pats = (r"""(?:href|data-href|data-url|data-download|content)\s*=\s*["']([^"']+?\.zip)(?:\?[^"']*)?["']""",
+            r"""["'(\s](https?://[^"'()\s<>]+?\.zip)(?:\?[^"'()\s<>]*)?(?=["')\s<])""",
+            r"""["'](/[^"'\s<>]+?\.zip)["']""")
+    for pat in pats:
+        for m in re.finditer(pat, html, re.I):
+            u = urljoin(base, m.group(1))
+            if _host_ok(u) and u not in out:
+                out.append(u)
     return out
 
 
-def resolve(pack):
-    """The pack's current download link, read from its page."""
-    html = _get(pack["page"]).text
-    links = zip_links(html, pack["page"])
-    if not links:
-        raise ValueError("no download link found on the pack's page (the site may have changed) — use Open page "
-                         "and then 'Install a zip I downloaded…'")
+def mirror_of(pack):
+    """The same pack on opengameart.org (Kenney uploads his packs there too), used if the main site fails."""
+    if pack.get("mirror"):
+        return pack["mirror"]
+    if "kenney.nl/assets/" in (pack.get("page") or ""):
+        return "https://opengameart.org/content/" + pack["page"].rstrip("/").rsplit("/", 1)[-1]
+    return ""
+
+
+def candidates(pack, log=print):
+    """Download links to try, best first: the pack's own page, then its mirror. Returns (links, problems)."""
+    links, problems = [], []
     hint = (pack.get("hint") or "").lower()
-    links.sort(key=lambda u: (hint not in u.lower() if hint else False, "source" in u.lower(), len(u)))
+    for page in [pack.get("page"), mirror_of(pack)]:
+        if not page:
+            continue
+        try:
+            found = zip_links(_get(page).text, page)
+        except Exception as e:
+            problems.append(f"{urlparse(page).hostname}: {_why(e)}")
+            continue
+        if not found:
+            problems.append(f"{urlparse(page).hostname}: no download link on the page")
+            continue
+        found.sort(key=lambda u: (hint not in u.lower() if hint else False, "source" in u.lower(),
+                                  "bundle" in u.lower() or "all-in" in u.lower(), len(u)))
+        links += [u for u in found if u not in links]
+    return links, problems
+
+
+def _why(e):
+    """A short reason for a failed request."""
+    import requests
+    if isinstance(e, requests.HTTPError) and e.response is not None:
+        code = e.response.status_code
+        return {403: "the site refused the download (403)", 404: "the page or file is gone (404)",
+                429: "too many requests — try again in a minute (429)"}.get(code, f"error {code}")
+    if isinstance(e, requests.ConnectionError):
+        return "couldn't connect (offline, or a firewall/antivirus is blocking it)"
+    if isinstance(e, requests.Timeout):
+        return "the site took too long to answer"
+    return str(e)[:120] or e.__class__.__name__
+
+
+def resolve(pack):
+    """The pack's best download link (its own page first, then its mirror)."""
+    links, problems = candidates(pack)
+    if not links:
+        raise ValueError("no download link found (" + "; ".join(problems) + ") — use Open page and then "
+                         "'Install a zip I downloaded…'")
     return links[0]
 
 
@@ -194,31 +265,35 @@ def human(n):
 
 def download(pid, log=print, progress=None, cancel=None):
     """Download and install a pack. Returns the install report (see check)."""
+    import zipfile
     pack = PACKS[pid]
-    url = resolve(pack)
     log(f"Downloading {pack['name']} ({pack['author']})…")
+    links, problems = candidates(pack, log)
     tmp_dir = os.path.join(lib3d.FOLDER, "_downloads")
     os.makedirs(tmp_dir, exist_ok=True)
     part = os.path.join(tmp_dir, pid + ".zip.part")
-    r = _get(url, stream=True, timeout=60)
-    total = int(r.headers.get("Content-Length") or 0)
-    if total > MAX_DOWNLOAD:
-        raise ValueError(f"the pack is unusually big ({total // 1048576} MB)")
-    got = 0
-    with open(part, "wb") as f:
-        for chunk in r.iter_content(1 << 20):
-            if cancel and cancel():
-                f.close()
-                os.remove(part)
-                raise RuntimeError("Cancelled")
-            got += len(chunk)
-            if got > MAX_DOWNLOAD:
-                raise ValueError("the download is bigger than any model pack should be")
-            f.write(chunk)
-            if progress and total:
-                progress(got / total)
     zpath = os.path.join(tmp_dir, pid + ".zip")
-    os.replace(part, zpath)
+    for url in links[:4]:
+        try:
+            _fetch(url, part, progress, cancel)
+            if not zipfile.is_zipfile(part):
+                raise ValueError("the site sent a web page instead of the zip")
+            os.replace(part, zpath)
+            if urlparse(url).hostname != urlparse(pack.get("page") or "").hostname:
+                log(f"  (got it from {urlparse(url).hostname})")
+            break
+        except RuntimeError:
+            raise
+        except Exception as e:
+            problems.append(f"{urlparse(url).hostname}: {_why(e)}")
+            log(f"  {urlparse(url).hostname} didn't work ({_why(e)}), trying the next source…")
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+    else:
+        raise ValueError("couldn't download it: " + ("; ".join(problems) or "no download link found") +
+                         ". Press Open page, download the zip in your browser, then 'Install a zip I downloaded…'")
     try:   # the real size, for the window's Size column
         cache = {}
         if os.path.isfile(SIZES):
@@ -236,6 +311,30 @@ def download(pid, log=print, progress=None, cancel=None):
             os.remove(zpath)
         except OSError:
             pass
+
+
+def _fetch(url, part, progress=None, cancel=None):
+    """Stream one download to `part` (size-capped, cancellable)."""
+    r = _get(url, stream=True, timeout=60)
+    if "text/html" in (r.headers.get("Content-Type") or "").lower():
+        r.close()
+        raise ValueError("the site sent a web page instead of the zip")
+    total = int(r.headers.get("Content-Length") or 0)
+    if total > MAX_DOWNLOAD:
+        raise ValueError(f"the pack is unusually big ({total // 1048576} MB)")
+    got = 0
+    with open(part, "wb") as f:
+        for chunk in r.iter_content(1 << 20):
+            if cancel and cancel():
+                f.close()
+                os.remove(part)
+                raise RuntimeError("Cancelled")
+            got += len(chunk)
+            if got > MAX_DOWNLOAD:
+                raise ValueError("the download is bigger than any model pack should be")
+            f.write(chunk)
+            if progress and total:
+                progress(got / total)
 
 
 def install_zip(zip_path, pid=None, pack=None, log=print):

@@ -374,25 +374,47 @@ def clean_slide(s, section="", i=0):
 
 
 # ---------------------------------------------------------------- writing
+AUTO_MIN, AUTO_MAX = 2.0, 20.0   # Auto length: never shorter or longer than this (minutes)
+
+
+def auto_guide(source=None):
+    """A rough natural length for Auto (minutes), from how much source material there is (None = topic only)."""
+    if not source:
+        return None
+    return max(3.0, min(AUTO_MAX, src_mod.source_words(source) / 320))
+
+
 def make_outline(llm, topic, minutes, audience, tone, extra, log=print, cancel=None, source=None, language=""):
-    n_sections = max(2, min(16, round(minutes / 2.2)))
+    auto = not minutes
+    n_sections = max(2, min(16, round((minutes or 8) / 2.2)))
     src_block = ""
     if source:
         src_block = (f"\nResearch source: \"{source['title']}\" ({src_mod.source_words(source)} words). Numbered "
                      f"sections with their openings:\n{src_mod.source_digest(source)}\n\nBase the video on this "
                      "source. For every section add \"source_sections\": the numbers of the source sections it "
                      "draws from.\n")
+    if auto:
+        g = auto_guide(source)
+        length_line = ("Length: choose the length this topic naturally needs: long enough to explain it properly with "
+                       "specific facts and examples, with no padding, no repeating and no rushing. Most topics need "
+                       "3-12 minutes; a big or deep one up to 20; a simple one 2-4."
+                       + (f" The source has material for roughly {g:.0f} minutes." if g else "")
+                       + f" Narration runs about {WORDS_PER_MIN} words a minute.")
+    else:
+        length_line = f"Length: about {minutes} minutes of narration (~{int(minutes * WORDS_PER_MIN)} words)."
     user = f"""Plan a 3D animated explainer video.
 Topic: {topic}
-Length: about {minutes} minutes of narration (~{int(minutes * WORDS_PER_MIN)} words).
+{length_line}
 Audience: {audience}
 Tone: {tone}
 {('Extra instructions: ' + extra) if extra else ''}
 {src_block}{lang_rule(language)}
 Return JSON: {{"title": "catchy YouTube title", "description": "2-3 sentence YouTube description",
 "thumbnail_text": "2-4 punchy words", "tags": ["8-15 YouTube tags"],
-"sections": [{{"title": "...", "summary": "what this section covers", "key_points": ["...", "..."]{', "source_sections": [0, 2]' if source else ''}}}]}}
-Use exactly {n_sections} sections. The first is a hook that sparks curiosity; the last is a short recap with a
+"sections": [{{"title": "...", "summary": "what this section covers", "key_points": ["...", "..."]{', "words": 250' if auto else ''}{', "source_sections": [0, 2]' if source else ''}}}]}}
+{('Use as many sections as the topic needs (2-14). For each give "words": how many words of narration it '
+  'deserves (hook and recap 60-150, others 120-600), so the whole video is as long as it naturally should be.')
+ if auto else f'Use exactly {n_sections} sections.'} The first is a hook that sparks curiosity; the last is a short recap with a
 closing thought. Points must be factual and specific; no filler."""
     data = llm.chat_json("You are an expert YouTube scriptwriter for educational explainer videos. Reply with JSON "
                          "only.", user, log=log, cancel=cancel)
@@ -533,6 +555,31 @@ def project_from_text(llm, text, title="My video", log=print, cancel=None, use_l
             "tags": [], "slides": slides}
 
 
+def auto_plan(secs, source=None):
+    """Words per section for Auto length: the writer's own estimate for each section (sensible defaults when it
+    gives none), kept between AUTO_MIN and AUTO_MAX minutes in total."""
+    n = len(secs)
+    plan = []
+    for i, sec in enumerate(secs):
+        edge = i in (0, n - 1)
+        try:
+            w = int(float(str(sec.get("words", "")).split()[0]))
+        except (ValueError, IndexError):
+            w = 0
+        if w <= 0:
+            w = 110 if edge else 300
+        plan.append(max(50, min(160 if edge else 700, w)))
+    total = sum(plan)
+    lo, hi = AUTO_MIN * WORDS_PER_MIN, AUTO_MAX * WORDS_PER_MIN
+    g = auto_guide(source)
+    if g:   # with a source, don't stray far from how much material there is
+        lo, hi = max(lo, g * 0.5 * WORDS_PER_MIN), min(hi, g * 1.6 * WORDS_PER_MIN)
+    if total and not lo <= total <= hi:
+        k = (lo if total < lo else hi) / total
+        plan = [max(40, int(w * k)) for w in plan]
+    return plan
+
+
 def generate_project(llm, topic, minutes=10, audience="curious adults", tone="friendly, clear, a little funny",
                      extra="", log=print, progress=None, cancel=None, source=None, language="English",
                      no_filler=True):
@@ -544,9 +591,13 @@ def generate_project(llm, topic, minutes=10, audience="curious adults", tone="fr
     secs = outline["sections"]
     n = len(secs)
     log(f"Title: {outline['title']}  ({n} sections)")
-    weights = [0.7 if i in (0, n - 1) else 1.0 for i in range(n)]
-    total = minutes * WORDS_PER_MIN
-    plan = [int(total * w / sum(weights)) for w in weights]
+    if minutes:
+        weights = [0.7 if i in (0, n - 1) else 1.0 for i in range(n)]
+        total = minutes * WORDS_PER_MIN
+        plan = [int(total * w / sum(weights)) for w in weights]
+    else:
+        plan = auto_plan(secs, source)
+        log(f"Auto length: about {sum(plan) / WORDS_PER_MIN:.1f} minutes ({sum(plan)} words)")
     slides = []
     for i, sec in enumerate(secs):
         if cancel and cancel():

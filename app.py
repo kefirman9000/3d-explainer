@@ -36,7 +36,8 @@ PIC_STYLES = {"mixed": "Mostly full screen, now and then on an easel", "full": "
               "framed": "On an easel in the 3D scene"}
 TONES = ["friendly, clear, a little funny", "calm and documentary", "energetic YouTuber", "serious and factual",
          "storytelling, dramatic", "simple, for kids"]
-LENGTHS = ["Short (under 60 s)", "3 minutes", "5 minutes", "8 minutes", "10 minutes", "15 minutes", "20 minutes",
+AUTO_LENGTH = "Auto (natural length)"
+LENGTHS = ["Short (under 60 s)", AUTO_LENGTH, "3 minutes", "5 minutes", "8 minutes", "10 minutes", "15 minutes", "20 minutes",
            "30 minutes"]
 FORMATS = ["Long video + Shorts", "Long video only", "Short only"]
 SCENE_HELP = ("type: world (env + objects), globe, bar_chart, pie_chart, timeline, layers, pyramid, process, crowd, "
@@ -50,7 +51,7 @@ def load_settings():
     from vid3d.pipeline import DEFAULTS
     s = dict(DEFAULTS)
     s.update({"dark_mode": False, "easy_voice": "Heart — woman, American", "format_choice": FORMATS[0],
-              "length_choice": "8 minutes", "last_project": "", "check_updates_on_start": True})
+              "length_choice": "Auto (natural length)", "last_project": "", "check_updates_on_start": True})
     try:
         with open(SETTINGS_FILE, encoding="utf-8") as f:
             s.update(json.load(f))
@@ -521,7 +522,7 @@ class App(tk.Tk):
         if self.fmt.get() == "Short only" and not self.length.get().startswith("Short"):
             self.length.set(LENGTHS[0])
         elif self.fmt.get() != "Short only" and self.length.get().startswith("Short"):
-            self.length.set("8 minutes")
+            self.length.set(AUTO_LENGTH)
 
     def _music_choices(self):
         from vid3d import studiolab, sfx
@@ -1512,7 +1513,7 @@ class App(tk.Tk):
                                          int(self.s.get("short_seconds", 50)), log=self.log, cancel=self._cancel,
                                          source=source, language=self.s.get("language"))
         L = self.length.get()
-        minutes = int(L.split()[0]) if L[:1].isdigit() else 8
+        minutes = int(L.split()[0]) if L[:1].isdigit() else (None if L == AUTO_LENGTH else 8)
         return script.generate_project(llm, topic, minutes, self.s.get("audience"), self.s.get("tone"), extra,
                                        self.log, self._prog, self._cancel, source, self.s.get("language", "English"))
 
@@ -2738,7 +2739,7 @@ class App(tk.Tk):
                     fn()
                     msg = None
                 except Exception as e:
-                    msg = str(e)[:220]
+                    msg = str(e)[:500]
                 busy["pid"] = None
 
                 def after():
