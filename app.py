@@ -219,11 +219,12 @@ class App(tk.Tk):
                          ("Load sample", self.load_sample)):
             ttk.Button(tb, text=txt, style="Header.TButton", command=cmd).pack(side="left", padx=1)
         self.title_var = tk.StringVar(value="(no project)")
-        ttk.Label(tb, textvariable=self.title_var, style="HeaderMuted.TLabel").pack(side="left", padx=18)
+        ttk.Label(tb, textvariable=self.title_var, style="HeaderMuted.TLabel").pack(side="left", padx=10)
         ttk.Button(tb, text="⟳ Update", style="Header.TButton", command=self.check_updates).pack(side="right")
+        ttk.Button(tb, text="📦 3D packs", style="Header.TButton", command=self.model_sites).pack(side="right", padx=4)
         ttk.Button(tb, text="🗂 Storyboard", style="Header.TButton", command=self.open_storyboard).pack(
             side="right", padx=4)
-        ttk.Button(tb, text="📝 Description", style="Header.TButton", command=self.open_desc).pack(side="right",
+        ttk.Button(tb, text="📝 YouTube text", style="Header.TButton", command=self.open_desc).pack(side="right",
                                                                                                 padx=4)
         ttk.Button(tb, text="☀ Light" if theme.DARK else "🌙 Dark", style="Header.TButton",
                    command=self.toggle_dark).pack(side="right", padx=4)
@@ -246,9 +247,9 @@ class App(tk.Tk):
             ttk.Label(sb, text=label, style="StripH.TLabel").pack(side="left")
             dot = ttk.Label(sb, text="…", width=dot_w, style="Strip.TLabel")
             dot.pack(side="left", padx=(6, 4))
-            btn = ttk.Button(sb, text="▶ Start", style="Small.TButton", width=8, command=toggle)
+            btn = ttk.Button(sb, text="▶ Start", style="Small.TButton", width=7, command=toggle)
             btn.pack(side="left")
-            ttk.Button(sb, text="Free GPU", style="Small.TButton", command=free).pack(side="left", padx=(4, 0))
+            ttk.Button(sb, text="Free GPU", style="Small.TButton", width=0, command=free).pack(side="left", padx=(4, 0))
             ttk.Separator(sb, orient="vertical", style="Strip.TSeparator").pack(side="left", fill="y", padx=16)
             return dot, btn
         self.ollama_dot, self.ollama_btn = svc(
@@ -263,8 +264,8 @@ class App(tk.Tk):
         ttk.Label(sb, text="3D", style="StripH.TLabel").pack(side="left")
         self.gpu_dot = ttk.Label(sb, text="… checking", style="Strip.TLabel", width=24)
         self.gpu_dot.pack(side="left", padx=(6, 4))
-        ttk.Button(sb, text="🔇 Stop sound", style="Small.TButton", command=stop_sound).pack(side="left")
-        ttk.Button(sb, text="⏹ Stop current job", style="Danger.TButton", command=self.stop).pack(side="right")
+        ttk.Button(sb, text="🔇 Stop sound", style="Small.TButton", width=0, command=stop_sound).pack(side="left")
+        ttk.Button(sb, text="⏹ Stop current job", style="Danger.TButton", width=0, command=self.stop).pack(side="right")
         self.after(1200, self._check_gpu)
 
     def _check_gpu(self):
@@ -1012,10 +1013,30 @@ class App(tk.Tk):
         self.nb.add(f, text="4  Look")
         cols = ttk.Frame(f)
         cols.pack(fill="both", expand=True)
-        a = ttk.Frame(cols)
-        a.pack(side="left", fill="both", expand=True)
-        b = ttk.Frame(cols, padding=(18, 0, 0, 0))
-        b.pack(side="left", fill="both", expand=True)
+        b = ttk.Frame(cols, padding=(18, 0, 0, 0), width=self._px(470))
+        b.pack(side="right", fill="y")          # packed first: the 3D models column keeps its width
+        b.pack_propagate(False)
+        # the settings column scrolls, so nothing is cut off on smaller screens
+        holder = ttk.Frame(cols)
+        holder.pack(side="left", fill="both", expand=True)
+        cv = tk.Canvas(holder, highlightthickness=0, background=theme.BG)
+        sb = ttk.Scrollbar(holder, orient="vertical", command=cv.yview)
+        cv.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        cv.pack(side="left", fill="both", expand=True)
+        a = ttk.Frame(cv)
+        win_id = cv.create_window(0, 0, window=a, anchor="nw")
+        a.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+        cv.bind("<Configure>", lambda e: cv.itemconfigure(win_id, width=e.width))
+
+        def wheel(e):
+            if cv.bbox("all") and cv.bbox("all")[3] > cv.winfo_height():
+                cv.yview_scroll(int(-e.delta / 120) or (-1 if e.num == 4 else 1), "units")
+        for w in (cv, a):
+            w.bind("<Enter>", lambda e: (cv.bind_all("<MouseWheel>", wheel), cv.bind_all("<Button-4>", wheel),
+                                         cv.bind_all("<Button-5>", wheel)))
+            w.bind("<Leave>", lambda e: (cv.unbind_all("<MouseWheel>"), cv.unbind_all("<Button-4>"),
+                                         cv.unbind_all("<Button-5>")))
 
         def row(parent, r, label, widget):
             ttk.Label(parent, text=label).grid(row=r, column=0, sticky="w", pady=3)
@@ -1052,10 +1073,12 @@ class App(tk.Tk):
         pc.pack(fill="x")
         row(pc, 0, "How many", ttk.Combobox(pc, textvariable=self.pics, values=["Off", "Some", "Lots"],
                                             state="readonly", width=8))
-        row(pc, 1, "Shown", ttk.Combobox(pc, textvariable=self.pic_style, values=list(PIC_STYLES.values()),
-                                         state="readonly", width=34))
-        ttk.Combobox(pc, textvariable=self.pic_fit, values=list(PIC_FITS.values()), state="readonly",
-                     width=30).grid(row=1, column=2, sticky="w")
+        shown = ttk.Frame(pc)
+        ttk.Combobox(shown, textvariable=self.pic_style, values=list(PIC_STYLES.values()), state="readonly",
+                     width=30).pack(side="left")
+        ttk.Combobox(shown, textvariable=self.pic_fit, values=list(PIC_FITS.values()), state="readonly",
+                     width=28).pack(side="left", padx=(6, 0))
+        row(pc, 1, "Shown", shown)
         for r, (key, text) in enumerate((
                 ("review_pictures", "Let me check the pictures before the video is made (keep, swap, pick or "
                                     "remove each one)"),
@@ -1073,7 +1096,7 @@ class App(tk.Tk):
                                          ("src_loc", "Library of Congress"), ("src_smithsonian", "Smithsonian"),
                                          ("src_met", "The Met"), ("src_artic", "Art Inst. Chicago"),
                                          ("src_cleveland", "Cleveland Museum"))):
-            ttk.Checkbutton(src, text=text, variable=self.v[key]).grid(row=n // 5, column=n % 5, sticky="w",
+            ttk.Checkbutton(src, text=text, variable=self.v[key]).grid(row=n // 4, column=n % 4, sticky="w",
                                                                          padx=(0, 10))
         for r, (key, label, url) in enumerate((
                 ("pexels_key", "Pexels key", "https://www.pexels.com/api/"),
@@ -1094,11 +1117,12 @@ class App(tk.Tk):
 
         md = ttk.LabelFrame(b, text="3D models (free CC0)")
         md.pack(fill="x")
+        ttk.Button(md, text="📦 Free 3D asset packs (download)…", style="Accent.TButton",
+                   command=self.model_sites).pack(fill="x", pady=(0, 6))
         mb = ttk.Frame(md)
         mb.pack(fill="x")
         ttk.Button(mb, text="📂 Open my models folder", command=self.open_models).pack(side="left")
         ttk.Button(mb, text="⟳ Rescan", command=self.rescan_models).pack(side="left", padx=4)
-        ttk.Button(mb, text="📦 Free asset packs…", command=self.model_sites).pack(side="left")
         self.models_info = tk.StringVar(value="")
         ttk.Label(md, textvariable=self.models_info, foreground=theme.MUTED).pack(anchor="w", pady=(4, 0))
         ttk.Checkbutton(md, text="Search Poly Pizza for objects the kit doesn't have",

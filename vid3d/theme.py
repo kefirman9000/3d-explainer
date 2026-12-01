@@ -152,6 +152,7 @@ def apply(root):
     style.configure("HeaderMuted.TLabel", background=HEADER, foreground=HEADER_MUTED, font=(FAMILY, 10))
     _flat(style, "Header.TButton", HEADER, foreground=HEADER_FG, padding=(10, 5), relief="flat",
           focuscolor=HEADER)
+    style.configure("Header.TButton", width=0)   # as wide as its text (the top bar has many buttons)
     style.map("Header.TButton", background=[("pressed", HEADER_PRESSED), ("active", HEADER_HOVER)],
               lightcolor=[("pressed", HEADER_PRESSED), ("active", HEADER_HOVER)],
               darkcolor=[("pressed", HEADER_PRESSED), ("active", HEADER_HOVER)],
