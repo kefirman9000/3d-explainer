@@ -29,7 +29,49 @@ PRESETS = {
     "synthwave": ("Retro synthwave", "synthwave", "dreamy", 0.35, True),
     "neoclassical": ("Neoclassical strings", "neoclassical", "romantic", 0.3, False),
     "bossa": ("Bossa nova", "bossa_nova", "chill", 0.3, True),
+    # more background-friendly genres (all real Studio Lab ids)
+    "triphop": ("Trip hop", "trip_hop", "mysterious", 0.3, True),
+    "deephouse": ("Deep house", "deep_house", "chill", 0.35, True),
+    "tropical": ("Tropical house", "tropical_house", "happy", 0.35, True),
+    "futuregarage": ("Future garage", "future_garage", "melancholic", 0.3, True),
+    "vaporwave": ("Vaporwave", "vaporwave", "dreamy", 0.25, True),
+    "smoothjazz": ("Smooth jazz", "smooth_jazz", "chill", 0.3, True),
+    "jazz": ("Jazz", "jazz", "chill", 0.3, True),
+    "funk": ("Funk", "funk", "happy", 0.4, True),
+    "motown": ("Motown soul", "motown", "happy", 0.35, True),
+    "folk": ("Acoustic folk", "folk", "happy", 0.3, True),
+    "country": ("Country", "country", "happy", 0.35, True),
+    "western": ("Wild west", "western", "mysterious", 0.35, True),
+    "blues": ("Blues", "blues", "melancholic", 0.3, True),
+    "reggae": ("Reggae", "reggae", "chill", 0.3, True),
+    "afrobeat": ("Afrobeat", "afrobeat", "energetic", 0.4, True),
+    "bollywood": ("Bollywood", "bollywood", "happy", 0.4, True),
+    "tango": ("Tango", "tango", "romantic", 0.35, True),
+    "samba": ("Samba", "samba", "happy", 0.4, True),
+    "epicchoir": ("Epic choir", "epic_choir", "epic", 0.45, True),
+    "trailer": ("Hybrid trailer", "hybrid_trailer", "epic", 0.5, True),
+    "adventure": ("Adventure orchestra", "adventure", "epic", 0.4, True),
+    "tension": ("Tension / suspense", "tension", "dark", 0.3, True),
+    "journey": ("Cinematic journey", "cinematic_journey", "dreamy", 0.35, True),
+    "baroque": ("Baroque", "baroque", "happy", 0.3, False),
+    "classical": ("Classical (Mozart era)", "classical_period", "happy", 0.3, False),
+    "pianominiature": ("Piano miniature", "piano_miniature", "melancholic", 0.2, False),
+    "electroswing": ("Electro swing", "electro_swing", "happy", 0.4, True),
+    "citypop": ("City pop", "city_pop", "happy", 0.35, True),
+    "chiptune": ("Chiptune / 8-bit", "chiptune", "happy", 0.4, True),
+    "ps1": ("90s video game", "ps1_game", "dreamy", 0.35, True),
+    "postrock": ("Post-rock", "post_rock", "melancholic", 0.35, True),
+    "boombap": ("Boom bap", "boombap", "chill", 0.35, True),
+    "phonk": ("Phonk", "phonk", "dark", 0.45, True),
+    "horror": ("Horror / dread", "horror", "dark", 0.3, True),
+    "spookytv": ("Spooky TV theme", "spooky_tv_theme", "mysterious", 0.35, True),
+    "christmas": ("Christmas orchestral (joyful)", "christmas_joyful", "happy", 0.4, True),
+    "christmaslofi": ("Christmas lo-fi", "christmas_lofi", "chill", 0.3, True),
+    "christmasmagic": ("Christmas magic (celesta)", "christmas_magic", "dreamy", 0.3, True),
+    "gamelan": ("Gamelan", "gamelan", "dreamy", 0.3, True),
 }
+MOODS = ["chill", "happy", "dreamy", "mysterious", "melancholic", "romantic", "epic", "energetic", "dark",
+         "aggressive"]
 AUTO = "auto"
 _TOPIC_HINTS = [  # words in the title/topic -> preset, for "Auto (fits the topic)"
     (("war", "battle", "empire", "ancient", "history", "medieval", "king", "queen", "revolution", "mystery",
@@ -40,11 +82,21 @@ _TOPIC_HINTS = [  # words in the title/topic -> preset, for "Auto (fits the topi
       "success", "learn"), "uplifting"),
     (("art", "painting", "music", "poet", "love", "life of", "biography"), "neoclassical"),
     (("food", "travel", "coffee", "city", "culture"), "bossa"),
+    (("christmas", "santa", "holiday", "winter", "snow"), "christmas"),
+    (("horror", "haunted", "ghost", "murder", "serial", "creepy"), "tension"),
+    (("game", "gaming", "nintendo", "retro", "arcade", "console"), "chiptune"),
+    (("jazz", "blues", "new orleans", "harlem"), "jazz"),
+    (("cowboy", "wild west", "frontier", "outlaw"), "western"),
+    (("india", "bollywood"), "bollywood"), (("africa", "nigeria", "ghana"), "afrobeat"),
+    (("brazil", "rio", "carnival"), "samba"), (("argentina", "buenos aires"), "tango"),
+    (("japan", "tokyo", "anime"), "citypop"),
 ]
 SECONDS_PER_LENGTH = 240.0  # roughly: --length 0.5 ran 131 s, 2.0 ran 464 s (lo-fi, 75 bpm)
 
 
 def choose(preset, title=""):
+    if str(preset).startswith("style:"):    # any Studio Lab genre: "style:<id>" or "style:<id>:<mood>"
+        return preset
     if preset != AUTO:
         return preset if preset in PRESETS else "lofi"
     t = f" {title.lower()} "
@@ -52,6 +104,36 @@ def choose(preset, title=""):
         if any(w in t for w in words):
             return key
     return "lofi"
+
+
+def preset_info(preset):
+    """(label, style id, mood, energy, mute the lead) for a preset or any genre ("style:<id>[:<mood>]")."""
+    if str(preset).startswith("style:"):
+        parts = preset.split(":")
+        style = parts[1]
+        mood = parts[2] if len(parts) > 2 and parts[2] in MOODS else "chill"
+        return (style.replace("_", " "), style, mood, 0.32, True)
+    return PRESETS.get(preset, PRESETS["lofi"])
+
+
+def all_genres(folder=""):
+    """[(category, label, id)] for every genre your Studio Lab can make (from its docs/GENRES.md); the presets
+    if Studio Lab isn't found."""
+    import re
+    folder = folder or find("")
+    path = os.path.join(folder, "docs", "GENRES.md") if folder else ""
+    out, cat = [], ""
+    if path and os.path.isfile(path):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("## "):
+                    cat = re.sub(r"\s*\(\d+\)\s*$", "", line[3:].strip())
+                m = re.match(r"\|\s*(.+?)\s*\|\s*`([a-z0-9_]+)`\s*\|", line)
+                if m:
+                    out.append((cat, m.group(1), m.group(2)))
+    if not out:
+        out = [("Presets", v[0], v[1]) for v in PRESETS.values()]
+    return out
 
 
 def candidates(custom=""):
@@ -102,7 +184,7 @@ def _duration(path):
 
 def generate(folder, preset, seconds, out_dir, seed, log=print, cancel=None, timeout=1800):
     """One track (WAV) from Studio Lab. Returns its path."""
-    label, style, mood, energy, no_lead = PRESETS[preset]
+    label, style, mood, energy, no_lead = preset_info(preset)
     length = max(0.3, min(2.0, seconds / SECONDS_PER_LENGTH))
     tmp = os.path.join(out_dir, f"_studiolab_{seed}")
     shutil.rmtree(tmp, ignore_errors=True)
@@ -170,4 +252,4 @@ def music_for_video(folder, preset, total, out_dir, title="", log=print, cancel=
 
 
 def credit(key):
-    return f"Music: original {PRESETS[key][0].lower()} track made with Studio Lab"
+    return f"Music: original {preset_info(key)[0].lower()} track made with Studio Lab"

@@ -45,7 +45,7 @@ It looks and works like Stick Explainer, in light or dark mode (🌙 in the top 
 - **★ Easy:** type a topic, paste a link, an article or your own script, then pick what to make, how long, a voice, the language, pictures (tick **Approve pictures first** to keep, swap or remove each one before the video is made) and music (or **🎵 Use my own song**), and press **🎬 Make my video**. *More options* has the audience, tone, look and transitions.
 - **1 Script:** the Ollama model, topic ideas, and writing the script on its own.
 - **2 Scenes:** every slide with a big 3D preview. Edit the narration, headline, 3D scene and picture search, or ask the AI for a new scene.
-- **3 Voice:** every voice, reading style, speed, voice polish, premium keys and pronunciations.
+- **3 Voice:** every voice (filter by women, men, English US/UK, other languages, fun & characters, premium & cloned), reading style, speed, voice polish, a **signature voice** (blend two voices into your own), **voice cloning** (free, on your PC), premium voices (**Load voices** with your key) and pronunciations. The ★ Easy tab has the same list: pick *Best picks* or any filter there (Santa is in Best picks and Fun & characters).
 - **4 Look:** headlines and labels, music and sound, real pictures, your 3D model library, and the full 3D kit list.
 - **5 Render:** resolution, fps, quality, renderer, transitions, Shorts, ComfyUI and the log.
 - **Batch:** queue many videos and make them one after another.
@@ -133,6 +133,7 @@ It looks and works like Stick Explainer, in light or dark mode (🌙 in the top 
   - **Optional Chatterbox voice cloning:** run `install_voice_clone.bat`
   - **Extras:** narrator styles, speed, voice polish and ▶ previews
 - **Music:** built-in tracks, **your own song**, or **🎹 Studio Lab** for new original music made for each video. The music ducks under the voice.
+  - **Studio Lab genres:** 49 ready-made picks in the music list (lo-fi, jazz, cinematic, trailer, folk, country, Bollywood, samba, chiptune, horror, Christmas and more; *Auto* picks one from the topic), and **🎹 More genres…** to search all of your Studio Lab's genres (400+) and choose a mood.
   - **Your own song:** press **🎵 Use my own song…**, drop an mp3/wav/m4a/ogg/flac file anywhere on the window, or put songs in the `music` folder and pick them from the list. A short song loops to fit the video; every song fades out at the end.
 - **Output:**
   - **Video:** MP4 at 720p, 1080p or 1440p, 24, 30 or 60 fps (NVIDIA NVENC when available), at -16 LUFS loudness

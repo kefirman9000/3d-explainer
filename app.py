@@ -94,7 +94,14 @@ class App(tk.Tk):
         "Nicole — woman, American (soft)": "kokoro:af_nicole", "Puck — man, American (playful)": "kokoro:am_puck",
         "Lily — woman, British": "kokoro:bf_lily", "Fable — man, British (storyteller)": "kokoro:bm_fable",
         "Aoede — woman, American": "kokoro:af_aoede", "Adam — man, American (deep)": "kokoro:am_adam",
+        "Santa — man, American (jolly)": "kokoro:am_santa", "Onyx — man, American (rich)": "kokoro:am_onyx",
+        "Nova — woman, American (bright)": "kokoro:af_nova", "Sarah — woman, American (warm)": "kokoro:af_sarah",
     }
+    VOICE_FILTERS = ["Best picks", "Women", "Men", "English (US)", "English (UK)", "Other languages",
+                     "Fun & characters", "Premium & cloned", "All"]
+    FUN_VOICES = {"am_santa", "em_santa", "pm_santa", "am_puck", "bm_fable", "af_nova", "am_echo", "af_jessica"}
+    VOICE_TAB = "(the voice chosen in the Voice tab)"
+    SIGNATURE = "★ My signature voice"
 
     def __init__(self):
         theme.enable_dpi_awareness()
@@ -342,11 +349,24 @@ class App(tk.Tk):
             row=0, column=3, sticky="w")
         ttk.Label(o, text="Voice", font=big).grid(row=0, column=4, sticky="w", padx=(30, 8))
         self.easy_voice = tk.StringVar(value=self.s.get("easy_voice") or next(iter(self.EASY_VOICES)))
-        ttk.Combobox(o, textvariable=self.easy_voice, state="readonly", width=32, font=big, height=20,
-                     values=list(self.EASY_VOICES) + ["(the voice chosen in the Voice tab)"]).grid(row=0, column=5,
-                                                                                                    sticky="w")
+        self.easy_vfilter = tk.StringVar(value=self.s.get("easy_voice_filter", "Best picks"))
+        self.easy_voice_box = ttk.Combobox(o, textvariable=self.easy_voice, state="readonly", width=32, font=big,
+                                           height=24, values=self._easy_voice_names(),
+                                           postcommand=lambda: self.easy_voice_box.configure(
+                                               values=self._easy_voice_names()))
+        self.easy_voice_box.grid(row=0, column=5, sticky="w")
         ttk.Button(o, text="▶", width=3, command=lambda: self._speak(
             "Hi! This is how I'll sound in your 3D video.", self._easy_voice_id())).grid(row=0, column=6, padx=6)
+        vfl = ttk.Combobox(o, textvariable=self.easy_vfilter, values=self.VOICE_FILTERS, state="readonly", width=16)
+        vfl.grid(row=0, column=7, sticky="w")
+
+        def vfilter_changed(e=None):
+            names = self._easy_voice_names()
+            self.easy_voice_box.configure(values=names)
+            if self.easy_voice.get() not in names and names:
+                self.easy_voice.set(names[0])
+            self.log(f"Voice list: {len(names) - 1} voice(s) — {self.easy_vfilter.get()}")
+        vfl.bind("<<ComboboxSelected>>", vfilter_changed)
         self.fmt.trace_add("write", lambda *a: self._fmt_changed())
 
         o2 = ttk.Frame(f)
@@ -392,6 +412,7 @@ class App(tk.Tk):
                                           width=38, font=big)]
         self._music_boxes[-1].pack(side="left")
         ttk.Button(o3, text="🎵 Use my own song…", command=self.pick_music).pack(side="left", padx=8)
+        ttk.Button(o3, text="🎹 More genres…", command=self.pick_genre).pack(side="left", padx=(0, 8))
         ttk.Label(o3, text="or drop a song file anywhere on this window", foreground=theme.MUTED).pack(side="left")
         self._build_easy_more(f)
 
@@ -478,9 +499,84 @@ class App(tk.Tk):
         for p in songs:
             ch[self._song_label(p)] = p
         ch["🎹 Studio Lab · Auto (fits the topic)"] = "studiolab:auto"
+        if cur.startswith("studiolab:style:"):          # a genre you picked from the full list
+            ch[self._genre_label(cur)] = cur
         ch.update({f"🎹 Studio Lab · {v[0]}": "studiolab:" + k for k, v in studiolab.PRESETS.items()})
         ch.update({label: "builtin:" + k for k, label in sfx.MUSIC_TRACKS.items()})
         return ch
+
+    def _genre_label(self, value):
+        from vid3d import studiolab
+        parts = value.split(":")
+        gid, mood = parts[2], (parts[3] if len(parts) > 3 else "chill")
+        name = next((lab for _, lab, i in studiolab.all_genres(studiolab.find(self.s.get("studiolab_path", "")))
+                     if i == gid), gid.replace("_", " "))
+        return f"🎹 Studio Lab · {name} ({mood})"
+
+    def pick_genre(self):
+        """Any of Studio Lab's genres (hundreds), searchable, with a mood."""
+        from vid3d import studiolab
+        folder = studiolab.find(self.s.get("studiolab_path", "") or self.v["studiolab_path"].get())
+        genres = studiolab.all_genres(folder)
+        win = tk.Toplevel(self)
+        win.title("Studio Lab genres")
+        win.geometry(self._scaled(620, 640))
+        top = ttk.Frame(win, padding=(12, 10))
+        top.pack(fill="x")
+        ttk.Label(top, text=f"{len(genres)} genres" + ("" if folder else " (Studio Lab not found: presets only — set "
+                                                                       "its folder in the Look tab)"),
+                  style="H.TLabel").pack(anchor="w")
+        sr = ttk.Frame(top)
+        sr.pack(fill="x", pady=(6, 0))
+        ttk.Label(sr, text="Search").pack(side="left")
+        q = tk.StringVar()
+        ent = ttk.Entry(sr, textvariable=q, width=26)
+        ent.pack(side="left", padx=6)
+        cats = ["All"] + sorted({c for c, _, _ in genres})
+        cat = tk.StringVar(value="All")
+        ttk.Combobox(sr, textvariable=cat, values=cats, state="readonly", width=12).pack(side="left")
+        ttk.Label(sr, text="Mood").pack(side="left", padx=(12, 4))
+        mood = tk.StringVar(value="chill")
+        ttk.Combobox(sr, textvariable=mood, values=studiolab.MOODS, state="readonly", width=11).pack(side="left")
+        lb = tk.Listbox(win, activestyle="none", font=(theme.FAMILY, 10), height=24)
+        lb.pack(fill="both", expand=True, padx=12, pady=6)
+        shown = []
+
+        def fill(*a):
+            lb.delete(0, "end")
+            shown.clear()
+            words = q.get().lower().split()
+            for c, lab, gid in genres:
+                if cat.get() != "All" and c != cat.get():
+                    continue
+                if all(w in f"{lab} {gid} {c}".lower() for w in words):
+                    shown.append((lab, gid))
+                    lb.insert("end", f"{lab}   ·  {c}")
+        q.trace_add("write", fill)
+        cat.trace_add("write", fill)
+        fill()
+
+        def ok(*a):
+            sel = lb.curselection()
+            if not sel:
+                return
+            lab, gid = shown[sel[0]]
+            value = f"studiolab:style:{gid}:{mood.get()}"
+            label = f"🎹 Studio Lab · {lab} ({mood.get()})"
+            self.music_choices = {**self.music_choices, label: value}
+            for box in getattr(self, "_music_boxes", []):
+                box.configure(values=list(self.music_choices))
+            self.music_label.set(label)
+            self.log(f"Music: Studio Lab will make an original {lab} track ({mood.get()}) for each video")
+            win.destroy()
+        lb.bind("<Double-Button-1>", ok)
+        bar = ttk.Frame(win, padding=(12, 0, 12, 12))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="✓ Use this genre", style="Accent.TButton", command=ok).pack(side="right")
+        ttk.Label(bar, text="Double-click a genre, or pick one and press Use. The lead melody is kept quiet so it "
+                            "doesn't fight the voice.", foreground=theme.MUTED, wraplength=self._px(400),
+                  justify="left").pack(side="left")
+        ent.focus_set()
 
     @staticmethod
     def _song_label(path):
@@ -540,8 +636,72 @@ class App(tk.Tk):
                 walk(c)
         walk(self)
 
+    # ------------------------------------------------------------------ voices (all of them, filtered)
+    def _voice_catalog(self):
+        """(voice id, label) for every voice: your signature blend, the free on-PC voices, your cloned voice, and
+        premium voices whose key you've added (load them in the Voice tab)."""
+        from vid3d import tts
+        out = []
+        if self.s.get("voice_blend"):
+            a, b, w = tts.parse_blend(self.s["voice_blend"])
+            if b:
+                out.append((tts.blend_id(a, b, w), self.SIGNATURE + " · " + tts.blend_label(a, b, w)))
+        out += tts.local_voice_choices()
+        if self.s.get("clone_sample"):
+            out.append(("clone:" + self.s["clone_sample"],
+                        f"Cloned · {os.path.basename(self.s['clone_sample'])} · Chatterbox"))
+        cache = self.s.get("cloud_voice_cache") or {}
+        for prov in tts.CLOUD:
+            c = (self.s.get("cloud") or {}).get(prov) or {}
+            if cache.get(prov):
+                out += [tuple(x) for x in cache[prov]]
+            elif prov == "openai" and all(c.get(k) for k in tts.CLOUD[prov]["needs"]):
+                out += [(f"openai:{v}", f"{v.title()} · OpenAI") for v in tts.OPENAI_VOICES]
+        return out
+
+    def _voice_keep(self, flt, vid, label):
+        from vid3d import tts
+        low = label.lower()
+        kind = vid.split(":")[0]
+        if flt in ("All", "Best picks"):
+            return True
+        if flt == "English (US)":
+            return "english (us)" in low
+        if flt == "English (UK)":
+            return "english (uk)" in low
+        if flt == "Women":
+            return "female" in low
+        if flt == "Men":
+            return "· male" in low or " male ·" in low
+        if flt == "Other languages":
+            return kind in ("kokoro", "piper") and "english" not in low
+        if flt == "Fun & characters":
+            return vid.split(":", 1)[-1] in self.FUN_VOICES or label.startswith(self.SIGNATURE)
+        if flt == "Premium & cloned":
+            return kind in tuple(tts.CLOUD) + ("clone",) or label.startswith(self.SIGNATURE)
+        return True
+
+    def _easy_voice_names(self):
+        flt = self.easy_vfilter.get() if hasattr(self, "easy_vfilter") else "Best picks"
+        sig = [self.SIGNATURE] if self.s.get("voice_blend") else []
+        if flt == "Best picks":
+            return sig + list(self.EASY_VOICES) + [self.VOICE_TAB]
+        return sig + [l for v, l in self._voice_catalog() if self._voice_keep(flt, v, l)
+                      and not l.startswith(self.SIGNATURE)] + [self.VOICE_TAB]
+
+    def _easy_name_to_id(self, name):
+        if not name or name == self.VOICE_TAB:
+            return None
+        if name == self.SIGNATURE and self.s.get("voice_blend"):
+            return "kokoro:" + self.s["voice_blend"]
+        return self.EASY_VOICES.get(name) or dict((l, v) for v, l in self._voice_catalog()).get(name)
+
+    def _easy_voice(self):
+        """The Easy tab's voice id, or None to use the Voice tab's choice."""
+        return self._easy_name_to_id(self.easy_voice.get())
+
     def _easy_voice_id(self):
-        return self.EASY_VOICES.get(self.easy_voice.get()) or self.s.get("voice") or "kokoro:af_heart"
+        return self._easy_voice() or self.s.get("voice") or "kokoro:af_heart"
 
     def _easy_kind(self, text):
         from vid3d import sources, script
@@ -674,17 +834,23 @@ class App(tk.Tk):
         self.nb.add(f, text="3  Voice")
         vf = ttk.LabelFrame(f, text="Narrator")
         vf.pack(fill="x")
-        self.voice_choices = tts.local_voice_choices()
-        for prov in tts.CLOUD:
-            c = (self.s.get("cloud") or {}).get(prov) or {}
-            if prov == "openai" and all(c.get(k) for k in tts.CLOUD[prov]["needs"]):
-                self.voice_choices += [(f"openai:{v}", f"{v.title()} · OpenAI") for v in tts.OPENAI_VOICES]
-        self.voice_choices.append(("silent", "Silent (timing only, for fast tests)"))
+        self.voice_choices = self._voice_catalog() + [("silent", "Silent (timing only, for fast tests)")]
         self.voice_var = tk.StringVar(value=dict(self.voice_choices).get(self.s.get("voice"),
                                                                          self.voice_choices[0][1]))
+        fr = ttk.Frame(vf)
+        fr.grid(row=6, column=1, sticky="w", padx=6, pady=(4, 0))
+        self.voice_filter = tk.StringVar(value=self.s.get("voice_filter", "All"))
+        ttk.Label(vf, text="Show voices").grid(row=6, column=0, sticky="w")
+        vfb = ttk.Combobox(fr, textvariable=self.voice_filter, state="readonly", width=20,
+                           values=[x for x in self.VOICE_FILTERS if x != "Best picks"])
+        vfb.pack(side="left")
+        vfb.bind("<<ComboboxSelected>>", lambda e: self.rebuild_voice_list())
+        self.voice_count = tk.StringVar()
+        ttk.Label(fr, textvariable=self.voice_count, foreground=theme.MUTED).pack(side="left", padx=10)
         ttk.Label(vf, text="Voice").grid(row=0, column=0, sticky="w")
-        ttk.Combobox(vf, values=[l for _, l in self.voice_choices], textvariable=self.voice_var, width=60,
-                     state="readonly", height=24).grid(row=0, column=1, sticky="w", padx=6, pady=3)
+        self.voice_box = ttk.Combobox(vf, values=[l for _, l in self.voice_choices], textvariable=self.voice_var,
+                                      width=60, state="readonly", height=24)
+        self.voice_box.grid(row=0, column=1, sticky="w", padx=6, pady=3)
         ttk.Button(vf, text="▶ Preview", command=lambda: self._speak(
             "Hello! This is how your 3D explainer video will sound.", self._voice_id())).grid(row=0, column=2)
         ttk.Label(vf, text="(★ = best. On the ★ Easy tab, pick \"the voice chosen in the Voice tab\" to use this "
@@ -715,6 +881,38 @@ class App(tk.Tk):
         ttk.Checkbutton(ck, text="Smart pacing", variable=self.v["smart_pacing"]).pack(side="left", padx=(16, 0))
         ttk.Checkbutton(ck, text="Emphasis", variable=self.v["emphasis"]).pack(side="left", padx=(16, 0))
 
+        bl = ttk.LabelFrame(f, text="Signature voice — blend two voices into one that's only yours")
+        bl.pack(fill="x", pady=(10, 0))
+        kv = [(v, f"{n} · {tts.lang_label(l)} · {g}") for v, n, l, g in tts.KOKORO_VOICES]
+        self._kokoro_names = {lab: v for v, lab in kv}
+        a0, b0, w0 = tts.parse_blend(self.s.get("voice_blend") or "af_heart+af_bella@0.3")
+        self.blend_a = tk.StringVar(value=next((lab for v, lab in kv if v == a0), kv[0][1]))
+        self.blend_b = tk.StringVar(value=next((lab for v, lab in kv if v == (b0 or "af_bella")), kv[1][1]))
+        self.blend_w = tk.DoubleVar(value=w0 or 0.3)
+        ttk.Combobox(bl, textvariable=self.blend_a, values=[l for _, l in kv], state="readonly", width=30,
+                     height=20).pack(side="left")
+        ttk.Label(bl, text="+").pack(side="left", padx=6)
+        ttk.Combobox(bl, textvariable=self.blend_b, values=[l for _, l in kv], state="readonly", width=30,
+                     height=20).pack(side="left")
+        ttk.Scale(bl, from_=0.05, to=0.95, variable=self.blend_w, length=150).pack(side="left", padx=(12, 4))
+        blend_lbl = ttk.Label(bl, width=11)
+        blend_lbl.pack(side="left")
+        upd = lambda *a: blend_lbl.configure(  # noqa: E731
+            text=f"{round((1 - self.blend_w.get()) * 100)}% / {round(self.blend_w.get() * 100)}%")
+        self.blend_w.trace_add("write", upd)
+        upd()
+        ttk.Button(bl, text="▶ Hear it", command=lambda: self._speak(
+            "Hi! This is my signature voice for the channel.", self._blend_voice())).pack(side="left", padx=6)
+        ttk.Button(bl, text="Use it", style="Accent.TButton", command=self.use_blend).pack(side="left")
+
+        cl = ttk.LabelFrame(f, text="Clone a voice (free, on this PC — run install_voice_clone.bat once)")
+        cl.pack(fill="x", pady=(10, 0))
+        self.clone_var = tk.StringVar(value=self.s.get("clone_sample", ""))
+        ttk.Entry(cl, textvariable=self.clone_var, width=70).pack(side="left")
+        ttk.Button(cl, text="Choose sample…", command=self.pick_clone).pack(side="left", padx=4)
+        ttk.Label(cl, text="10-20 s of your own clean speech, no music", foreground=theme.MUTED).pack(side="left",
+                                                                                                   padx=8)
+
         pk = ttk.LabelFrame(f, text="Premium voices (your own key)")
         pk.pack(fill="x", pady=10)
         self.key_vars = {}
@@ -728,9 +926,11 @@ class App(tk.Tk):
                 if need == "key":
                     ttk.Button(pk, text="Get a key", style="Small.TButton",
                                command=lambda u=info["link"]: webbrowser.open(u)).grid(row=r, column=2)
+                    ttk.Button(pk, text="Load voices", style="Small.TButton",
+                               command=lambda q=prov: self.load_cloud_voices(q)).grid(row=r, column=3, padx=4)
                 self.key_vars[(prov, need)] = var
                 r += 1
-        ttk.Label(pk, text="Add a key, then restart the app to see those voices in the list.",
+        ttk.Label(pk, text="Add a key, then press Load voices to add that provider's voices to every voice list.",
                   foreground=theme.MUTED).grid(row=r, column=1, sticky="w")
 
         pr = ttk.LabelFrame(f, text="Pronunciations  (one per line:  word = how to say it)")
@@ -738,9 +938,72 @@ class App(tk.Tk):
         self.pron_box = tk.Text(pr, height=5, wrap="none", font=(theme.MONO, 10))
         self.pron_box.pack(fill="both", expand=True)
         self.pron_box.insert("1.0", "\n".join(f"{k} = {v}" for k, v in (self.s.get("pronunciations") or {}).items()))
+        self.rebuild_voice_list()
 
     def _voice_id(self):
         return next((v for v, l in self.voice_choices if l == self.voice_var.get()), self.s.get("voice"))
+
+    def rebuild_voice_list(self, select=None):
+        """Refill the Voice tab's list (after a filter change, a new signature voice, clone or premium voices)."""
+        self.voice_choices = self._voice_catalog() + [("silent", "Silent (timing only, for fast tests)")]
+        flt = self.voice_filter.get() if hasattr(self, "voice_filter") else "All"
+        labels = [l for v, l in self.voice_choices if v == "silent" or self._voice_keep(flt, v, l)]
+        if select:
+            self.voice_var.set(dict(self.voice_choices).get(select, self.voice_var.get()))
+        if self.voice_var.get() not in labels:
+            labels.insert(0, self.voice_var.get())
+        if hasattr(self, "voice_box"):
+            self.voice_box.configure(values=labels)
+        if hasattr(self, "voice_count"):
+            self.voice_count.set(f"{len(labels) - 1} voices" + ("" if flt == "All" else
+                                                                f" of {len(self.voice_choices) - 1}"))
+        if hasattr(self, "easy_voice_box"):
+            self.easy_voice_box.configure(values=self._easy_voice_names())
+
+    def _blend_voice(self):
+        from vid3d import tts
+        a = self._kokoro_names.get(self.blend_a.get(), "af_heart")
+        b = self._kokoro_names.get(self.blend_b.get(), "af_bella")
+        return tts.blend_id(a, b, self.blend_w.get())
+
+    def use_blend(self):
+        vid = self._blend_voice()
+        self.s["voice_blend"] = vid.split(":", 1)[1]
+        self.s["voice"] = vid
+        self.rebuild_voice_list(select=vid)
+        self.easy_voice.set(self.SIGNATURE)
+        self.save_settings()
+        self.log("Your signature voice is ready: it's chosen on the ★ Easy tab and in the Voice tab.")
+
+    def pick_clone(self):
+        p = filedialog.askopenfilename(title="A 10-20 second recording of the voice to clone",
+                                       filetypes=[("Audio", "*.wav *.mp3 *.flac *.m4a"), ("All", "*.*")])
+        if p:
+            self.clone_var.set(p)
+            self.s["clone_sample"] = p
+            self.s["voice"] = "clone:" + p
+            self.rebuild_voice_list(select="clone:" + p)
+            self.easy_voice.set(self.VOICE_TAB)
+            self.log("Cloned voice selected (needs install_voice_clone.bat once). The ★ Easy tab now uses the "
+                     "Voice tab's voice.")
+
+    def load_cloud_voices(self, pid):
+        from vid3d import tts
+        s = copy.deepcopy(self.collect())
+
+        def work():
+            return tts.cloud_voice_choices(s, pid)
+
+        def done(v):
+            if v is None:
+                return
+            cache = self.s.setdefault("cloud_voice_cache", {})
+            cache[pid] = [list(x) for x in v]
+            self.rebuild_voice_list()
+            self.save_settings()
+            self.log(f"{tts.CLOUD[pid]['name']}: {len(v)} voices added to the lists"
+                     + ("" if v else " (check the key)"))
+        self.run_bg(f"Loading {tts.CLOUD[pid]['name']} voices", work, done)
 
     # ------------------------------------------------------------------ 4 Look
     def _build_look_tab(self):
@@ -771,6 +1034,8 @@ class App(tk.Tk):
         row(mu, 0, "Background music", mbox)
         ttk.Button(mu, text="🎵 Use my own song…", style="Small.TButton", command=self.pick_music).grid(row=0,
                                                                                                     column=2)
+        ttk.Button(mu, text="🎹 More genres…", style="Small.TButton", command=self.pick_genre).grid(row=0, column=3,
+                                                                                                 padx=4)
         ttk.Label(mu, text="Or drop a song file anywhere on this window, or put songs in the music folder. "
                            "It loops if it's shorter than the video and fades out at the end.",
                   foreground=theme.MUTED, wraplength=420, justify="left").grid(row=5, column=0, columnspan=3,
@@ -1013,6 +1278,11 @@ class App(tk.Tk):
         s["format_choice"] = self.fmt.get()
         s["length_choice"] = self.length.get()
         s["easy_voice"] = self.easy_voice.get()
+        s["easy_voice_filter"] = self.easy_vfilter.get()
+        if hasattr(self, "voice_filter"):
+            s["voice_filter"] = self.voice_filter.get()
+        if hasattr(self, "clone_var"):
+            s["clone_sample"] = self.clone_var.get().strip()
         s["niche"] = self.niche.get() if hasattr(self, "niche") else s.get("niche", "")
         s["queue"] = self.queue if hasattr(self, "queue") else s.get("queue", [])
         L = self.length.get()
@@ -1194,7 +1464,7 @@ class App(tk.Tk):
         self.run_bg("Writing the script", self._write, done)
 
     def make_all(self):
-        voice = self._easy_voice_id() if self.easy_voice.get() in self.EASY_VOICES else None
+        voice = self._easy_voice()
 
         def job():
             p = self._write()
@@ -1235,7 +1505,7 @@ class App(tk.Tk):
     def quick_draft(self):
         """The whole video drawn in 2D at 720p: check the timing, voice and pictures in a fraction of the time.
         Uses the open project (or writes the script first, like Make my video)."""
-        voice = self._easy_voice_id() if self.easy_voice.get() in self.EASY_VOICES else None
+        voice = self._easy_voice()
         if self.project and self.project.get("slides"):
             self.apply_slide(quiet=True)
             p = copy.deepcopy(self.project)
@@ -1255,7 +1525,7 @@ class App(tk.Tk):
             return
         self.apply_slide(quiet=True)
         p = copy.deepcopy(self.project)
-        voice = self._easy_voice_id() if self.easy_voice.get() in self.EASY_VOICES else None
+        voice = self._easy_voice()
         self.run_bg("Rendering", lambda: self._render(p, voice), self._render_done)
 
     def _render(self, p, voice=None, draft=False):
@@ -2447,8 +2717,7 @@ class App(tk.Tk):
         self.run_bg("Designing a new scene", job, done)
 
     def hear_slide(self):
-        self._speak(self.e_narr.get("1.0", "end").strip(), self._easy_voice_id()
-                    if self.easy_voice.get() in self.EASY_VOICES else None)
+        self._speak(self.e_narr.get("1.0", "end").strip(), self._easy_voice())
 
     def add_slide(self):
         if self.project is None:
