@@ -340,26 +340,56 @@ class App(tk.Tk):
         self.easy_text.bind("<<Paste>>", lambda e: self.after(50, self._easy_detect))
 
         big = (theme.FAMILY, 11)
-        o = ttk.Frame(f)
-        o.pack(fill="x", pady=12)
-        ttk.Label(o, text="What to make", font=big).grid(row=0, column=0, sticky="w", padx=(0, 8))
-        ttk.Combobox(o, textvariable=self.fmt, state="readonly", width=20, font=big, values=FORMATS).grid(
-            row=0, column=1, sticky="w")
-        ttk.Label(o, text="How long?", font=big).grid(row=0, column=2, sticky="w", padx=(30, 8))
-        ttk.Combobox(o, textvariable=self.length, state="readonly", width=18, font=big, values=LENGTHS).grid(
-            row=0, column=3, sticky="w")
-        ttk.Label(o, text="Voice", font=big).grid(row=0, column=4, sticky="w", padx=(30, 8))
+        from vid3d.flat.convert import STYLES
+        from vid3d.flat.player import THEMES_2D
+        grid = ttk.Frame(f)
+        grid.pack(fill="x", pady=(12, 4))
+        for c in range(3):
+            grid.columnconfigure(c, weight=1, uniform="cards")
+
+        def card(col, title):
+            outer = ttk.Frame(grid, style="Card.TFrame", padding=(14, 10, 14, 12))
+            outer.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 6, 0 if col == 2 else 6))
+            ttk.Label(outer, text=title.upper(), style="CardHead.TLabel").grid(row=0, column=0, columnspan=3,
+                                                                              sticky="w", pady=(0, 6))
+            outer.columnconfigure(1, weight=1)
+            return outer
+
+        def row(c, r, label, widget, extra=None):
+            ttk.Label(c, text=label, style="Card.TLabel").grid(row=r, column=0, sticky="w", padx=(0, 10), pady=3)
+            widget.grid(row=r, column=1, sticky="ew", pady=3)
+            if extra is not None:
+                extra.grid(row=r, column=2, sticky="w", padx=(6, 0), pady=3)
+
+        # ---- the video
+        cv = card(0, "Video")
+        row(cv, 1, "What to make", ttk.Combobox(cv, textvariable=self.fmt, state="readonly", values=FORMATS,
+                                               width=22))
+        row(cv, 2, "How long", ttk.Combobox(cv, textvariable=self.length, state="readonly", values=LENGTHS,
+                                           width=22))
+        row(cv, 3, "Language", ttk.Combobox(cv, textvariable=self.v["language"], state="readonly", width=22,
+                                           values=["English", "Spanish", "French", "German", "Italian",
+                                                   "Portuguese", "Hindi", "Dutch", "Polish", "Russian", "Turkish",
+                                                   "Chinese"]))
+        self.langs_label = tk.StringVar(value=self._langs_text())
+        row(cv, 4, "Also in", ttk.Button(cv, text="🌍 Other languages…", style="Card.TButton",
+                                        command=self.pick_languages))
+        ttk.Label(cv, textvariable=self.langs_label, style="CardMuted.TLabel", wraplength=self._px(360),
+                  justify="left").grid(row=5, column=0, columnspan=3, sticky="w", pady=(2, 0))
+
+        # ---- voice and music
+        cm = card(1, "Voice & music")
         self.easy_voice = tk.StringVar(value=self.s.get("easy_voice") or next(iter(self.EASY_VOICES)))
         self.easy_vfilter = tk.StringVar(value=self.s.get("easy_voice_filter", "Best picks"))
-        self.easy_voice_box = ttk.Combobox(o, textvariable=self.easy_voice, state="readonly", width=32, font=big,
-                                           height=24, values=self._easy_voice_names(),
+        self.easy_voice_box = ttk.Combobox(cm, textvariable=self.easy_voice, state="readonly", width=24, height=24,
+                                           values=self._easy_voice_names(),
                                            postcommand=lambda: self.easy_voice_box.configure(
                                                values=self._easy_voice_names()))
-        self.easy_voice_box.grid(row=0, column=5, sticky="w")
-        ttk.Button(o, text="▶", width=3, command=lambda: self._speak(
-            "Hi! This is how I'll sound in your 3D video.", self._easy_voice_id())).grid(row=0, column=6, padx=6)
-        vfl = ttk.Combobox(o, textvariable=self.easy_vfilter, values=self.VOICE_FILTERS, state="readonly", width=16)
-        vfl.grid(row=0, column=7, sticky="w")
+        row(cm, 1, "Voice", self.easy_voice_box, ttk.Button(cm, text="▶", width=3, style="Card.TButton", command=lambda: self._speak(
+            "Hi! This is how I'll sound in your 3D video.", self._easy_voice_id())))
+        vfl = ttk.Combobox(cm, textvariable=self.easy_vfilter, values=self.VOICE_FILTERS, state="readonly",
+                           width=24)
+        row(cm, 2, "Show", vfl)
 
         def vfilter_changed(e=None):
             names = self._easy_voice_names()
@@ -369,52 +399,40 @@ class App(tk.Tk):
             self.log(f"Voice list: {len(names) - 1} voice(s) — {self.easy_vfilter.get()}")
         vfl.bind("<<ComboboxSelected>>", vfilter_changed)
         self.fmt.trace_add("write", lambda *a: self._fmt_changed())
-
-        o2 = ttk.Frame(f)
-        o2.pack(fill="x", pady=(0, 6))
-        ttk.Label(o2, text="Language", font=big).pack(side="left", padx=(0, 8))
-        ttk.Combobox(o2, textvariable=self.v["language"], state="readonly", width=12, font=big,
-                     values=["English", "Spanish", "French", "German", "Italian", "Portuguese", "Hindi", "Dutch",
-                             "Polish", "Russian", "Turkish", "Chinese"]).pack(side="left")
-        ttk.Label(o2, text="Real pictures", font=big).pack(side="left", padx=(24, 8))
-        ttk.Combobox(o2, textvariable=self.pics, state="readonly", width=6, font=big,
-                     values=["Off", "Some", "Lots"]).pack(side="left")
-        ttk.Combobox(o2, textvariable=self.pic_style, state="readonly", width=30,
-                     values=list(PIC_STYLES.values())).pack(side="left", padx=6)
-        ttk.Combobox(o2, textvariable=self.pic_fit, state="readonly", width=28,
-                     values=list(PIC_FITS.values())).pack(side="left")
-        ttk.Checkbutton(o2, text="Approve pictures first",
-                        variable=self.v["review_pictures"]).pack(side="left", padx=(12, 0))
-        o4 = ttk.Frame(f)
-        o4.pack(fill="x", pady=(10, 0))
-        from vid3d.flat.convert import STYLES
-        from vid3d.flat.player import THEMES_2D
-        ttk.Label(o4, text="Scenes", font=big).pack(side="left", padx=(0, 8))
-        ttk.Combobox(o4, textvariable=self.scene_style, state="readonly", width=40, font=big,
-                     values=list(STYLES.values())).pack(side="left")
-        ttk.Label(o4, text="2D look", font=big).pack(side="left", padx=(24, 8))
-        ttk.Combobox(o4, textvariable=self.flat_theme, state="readonly", width=12, font=big,
-                     values=THEMES_2D).pack(side="left")
-        ttk.Checkbutton(o4, text="Approve scenes first (keep or redo each)",
-                        variable=self.v["review_scenes"]).pack(side="left", padx=(16, 0))
-        o5 = ttk.Frame(f)
-        o5.pack(fill="x", pady=(10, 0))
-        ttk.Label(o5, text="Also make it in", font=big).pack(side="left", padx=(0, 8))
-        self.langs_label = tk.StringVar(value=self._langs_text())
-        ttk.Button(o5, text="🌍 Languages…", command=self.pick_languages).pack(side="left")
-        ttk.Label(o5, textvariable=self.langs_label, foreground=theme.MUTED).pack(side="left", padx=8)
-        o3 = ttk.Frame(f)
-        o3.pack(fill="x", pady=(10, 0))
-        ttk.Label(o3, text="Music", font=big).pack(side="left", padx=(0, 8))
         self.music_choices = self._music_choices()
         cur = self.s.get("music") or "none"
         self.music_label = tk.StringVar(value=next((l for l, v in self.music_choices.items() if v == cur), cur))
-        self._music_boxes = [ttk.Combobox(o3, textvariable=self.music_label, values=list(self.music_choices),
-                                          width=38, font=big)]
-        self._music_boxes[-1].pack(side="left")
-        ttk.Button(o3, text="🎵 Use my own song…", command=self.pick_music).pack(side="left", padx=8)
-        ttk.Button(o3, text="🎹 More genres…", command=self.pick_genre).pack(side="left", padx=(0, 8))
-        ttk.Label(o3, text="or drop a song file anywhere on this window", foreground=theme.MUTED).pack(side="left")
+        self._music_boxes = [ttk.Combobox(cm, textvariable=self.music_label, values=list(self.music_choices),
+                                          width=24, height=24)]
+        row(cm, 3, "Music", self._music_boxes[-1])
+        mb = ttk.Frame(cm, style="Card.TFrame", borderwidth=0)
+        ttk.Button(mb, text="🎵 My own song…", style="Card.TButton", command=self.pick_music).pack(side="left")
+        ttk.Button(mb, text="🎹 More genres…", style="Card.TButton", command=self.pick_genre).pack(side="left",
+                                                                                                  padx=6)
+        mb.grid(row=4, column=1, columnspan=2, sticky="w", pady=3)
+        ttk.Label(cm, text="Tip: drop a song file anywhere on the window", style="CardMuted.TLabel").grid(
+            row=5, column=0, columnspan=3, sticky="w", pady=(2, 0))
+
+        # ---- scenes and pictures
+        cp = card(2, "Scenes & pictures")
+        row(cp, 1, "Scenes", ttk.Combobox(cp, textvariable=self.scene_style, state="readonly", width=24,
+                                         values=list(STYLES.values())))
+        row(cp, 2, "2D look", ttk.Combobox(cp, textvariable=self.flat_theme, state="readonly", width=24,
+                                          values=THEMES_2D))
+        pr = ttk.Frame(cp, style="Card.TFrame", borderwidth=0)
+        ttk.Combobox(pr, textvariable=self.pics, state="readonly", width=6, values=["Off", "Some", "Lots"]).pack(
+            side="left")
+        ttk.Combobox(pr, textvariable=self.pic_fit, state="readonly", width=16,
+                     values=list(PIC_FITS.values())).pack(side="left", padx=(6, 0), fill="x", expand=True)
+        row(cp, 3, "Pictures", pr)
+        row(cp, 4, "Shown", ttk.Combobox(cp, textvariable=self.pic_style, state="readonly", width=24,
+                                        values=list(PIC_STYLES.values())))
+        ap = ttk.Frame(cp, style="Card.TFrame", borderwidth=0)
+        ttk.Checkbutton(ap, text="Approve pictures", style="Card.TCheckbutton",
+                        variable=self.v["review_pictures"]).pack(side="left")
+        ttk.Checkbutton(ap, text="Approve scenes", style="Card.TCheckbutton",
+                        variable=self.v["review_scenes"]).pack(side="left", padx=(12, 0))
+        ap.grid(row=5, column=0, columnspan=3, sticky="w", pady=(4, 0))
         self._build_easy_more(f)
 
         b = ttk.Frame(f)

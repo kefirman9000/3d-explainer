@@ -99,6 +99,15 @@ It looks and works like Stick Explainer, in light or dark mode (🌙 in the top 
 - **Time of day and weather from the words:** outdoor scenes become dawn, sunset or night, and get rain, snow or fog when the line talks about it ("at midnight", "the storm", "a mysterious…"). The writer can also set `"time"` and `"weather"` in a scene.
 - **Kinetic 3D words:** the most memorable line of each section (a number, "first", "biggest"…) gets its key words dropping in as solid 3D letters as they're spoken.
 - **Other languages (🌍 Languages… on the ★ Easy tab):** the same video in Spanish, French, Hindi, German and more. Each is translated by the AI writer (narration, captions and every on-screen label), read by a voice for that language, and rendered with the same scenes and pictures into its own folder.
+- **Objects behave like what they are**, built-in or from your downloaded packs (read from each model's name):
+  - **Vehicles** drive in and idle with an engine shiver.
+  - **Boats** rise in, then bob and roll.
+  - **Aircraft and birds** swoop in and hover.
+  - **Trees and plants** grow up and sway in a breeze.
+  - **Coins, gems, trophies and chests** drop in, then turn and float like a showcase.
+  - **Characters and animals** hop in and breathe.
+  - **Signs, screens and flags** flip round.
+  - **Buildings and rocks** rise and stay put.
 - **Animation that feels filmed:**
   - Things arrive in their own way: heavy things drop in and bounce, buildings and trees grow out of the ground, signs and screens flip round, people and animals hop in, flying things swoop in.
   - Cars, walkers and planes speed up and slow down instead of moving at one speed. Things that cross the scene use a lane in front of everything else.

@@ -237,6 +237,28 @@ def apply(root):
                     relief="solid", borderwidth=1, padding=10)
     style.configure("TLabelframe.Label", background=BG, foreground=ACCENT, font=(FAMILY, 10, "bold"))
 
+    # cards: raised white (or dark) panels for grouped settings on the Easy tab
+    style.configure("Card.TFrame", background=SURFACE, bordercolor=BORDER, lightcolor=SURFACE, darkcolor=SURFACE,
+                    relief="solid", borderwidth=1)
+    style.configure("Card.TLabel", background=SURFACE, foreground=TEXT, font=(FAMILY, 10))
+    style.configure("CardHead.TLabel", background=SURFACE, foreground=ACCENT, font=(FAMILY, 10, "bold"))
+    style.configure("CardMuted.TLabel", background=SURFACE, foreground=MUTED, font=(FAMILY, 9))
+    soft = BTN_HOVER if not DARK else BTN
+    _flat(style, "Card.TButton", soft, border=BORDER, foreground=TEXT, padding=(10, 4), relief="flat",
+          focuscolor=soft, font=(FAMILY, 9))
+    style.map("Card.TButton", background=[("pressed", BTN_PRESSED), ("active", ACCENT_SOFT)],
+              lightcolor=[("pressed", BTN_PRESSED), ("active", ACCENT_SOFT)],
+              darkcolor=[("pressed", BTN_PRESSED), ("active", ACCENT_SOFT)],
+              bordercolor=[("active", ACCENT)], foreground=[("active", TEXT)])
+    style.configure("Card.TCheckbutton", background=SURFACE, foreground=TEXT, indicatorbackground=SURFACE,
+                    indicatorforeground=ACCENT, indicatormargin=(0, 0, 6, 0), upperbordercolor=BORDER,
+                    lowerbordercolor=BORDER, focuscolor=SURFACE, padding=(2, 2))
+    style.map("Card.TCheckbutton", background=[("active", SURFACE)],
+              indicatorbackground=[("selected", ACCENT), ("pressed", ACCENT_SOFT), ("active", ACCENT_SOFT)],
+              indicatorforeground=[("selected", "#ffffff")],
+              upperbordercolor=[("selected", ACCENT), ("active", ACCENT)],
+              lowerbordercolor=[("selected", ACCENT), ("active", ACCENT)])
+
     # progress, scale, scrollbars, separators
     style.configure("TProgressbar", background=ACCENT, troughcolor=TROUGH, bordercolor=TROUGH,
                     lightcolor=ACCENT, darkcolor=ACCENT, thickness=8)

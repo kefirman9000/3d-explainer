@@ -62,21 +62,72 @@ ENTRANCES = {
     "hop": {"dog", "cat", "cow", "horse", "penguin", "elephant", "dinosaur", "crowd", "people", "person"},
     "swoop": {"plane", "bird", "helicopter", "comet", "satellite", "cloud", "rain", "lightning", "snowflake"},
 }
-ENTRANCE_TIME = {"pop": 0.45, "drop": 0.75, "rise": 0.65, "flip": 0.6, "hop": 0.55, "swoop": 0.85}
+ENTRANCE_TIME = {"pop": 0.45, "drop": 0.75, "rise": 0.65, "flip": 0.6, "hop": 0.55, "swoop": 0.85,
+                 "drive_in": 0.9, "float_in": 0.8}
+
+# How a thing behaves, from the words in its name: works for the built-in kit AND for models from downloaded
+# packs ("Car Kit/sedan-sports.glb", "Nature/tree_pine_tall.gltf"...). (words, entrance, idle motion)
+BEHAVIORS = [
+    ("car truck bus van taxi police ambulance tractor jeep suv sedan firetruck kart racer motorcycle scooter "
+     "tank vehicle train tram forklift bulldozer excavator", "drive_in", "engine"),
+    ("boat ship ferry yacht canoe raft submarine sailboat galleon", "float_in", "float"),
+    ("plane airplane aeroplane jet helicopter drone ufo balloon spaceship spacecraft satellite rocket comet",
+     "swoop", "hover"),
+    ("bird eagle owl parrot butterfly bee", "swoop", "hover"),
+    ("house building tower skyscraper shop store office castle church temple wall fence bridge factory barn "
+     "hut cabin windmill lighthouse rock stone boulder cliff mountain volcano", "rise", "still"),
+    ("tree pine palm bush shrub plant flower grass crop corn wheat fern cactus mushroom reed sapling",
+     "rise", "sway"),
+    ("coin coins gem gems diamond crystal trophy star heart key chest treasure gold potion medal ring crown "
+     "bitcoin money cash", "drop", "showcase"),
+    ("character man woman person human people zombie skeleton knight robot farmer soldier wizard viking "
+     "pirate ninja adventurer", "hop", "breathe"),
+    ("dog cat cow horse pig sheep chicken duck fox deer bear wolf rabbit penguin elephant dinosaur lion tiger "
+     "monkey giraffe frog turtle animal", "hop", "breathe"),
+    ("sign signpost board billboard screen tv monitor flag banner poster whiteboard laptop phone", "flip",
+     "turn"),
+    ("chair table desk sofa couch bed lamp barrel crate box bench cabinet shelf fridge stove sink toilet "
+     "food apple banana burger pizza cake bread cheese bottle cup mug plate bowl tool hammer axe sword shield "
+     "book clock", "drop", "turn"),
+]
+
+
+def model_words(model):
+    """The words of a model's name (and, for your packs, its folder names)."""
+    m = str(model or "")
+    if m.startswith("icon:"):
+        m = m[5:]
+    elif m.startswith("lib:"):
+        m = m[4:].rsplit(".", 1)[0]
+    return set(re.findall(r"[a-z]+", re.sub(r"([a-z])([A-Z])", r"\1 \2", m).lower()))
+
+
+def behavior_for(model, pos=(0, 0, 0)):
+    """(entrance, idle motion) for a model."""
+    m = str(model or "")
+    if m.startswith("icon:"):
+        return "flip", "turn"
+    if m in MD.PEOPLE_STYLE:
+        return "hop", "breathe"
+    words = model_words(m)
+    # the file's own name decides first ("tree_house" in a City pack is a house), then its folders
+    name_words = set(re.findall(r"[a-z]+", m.rsplit("/", 1)[-1].lower())) if m.startswith("lib:") else words
+    for pool in (name_words, words):
+        for ws, ent, idle in BEHAVIORS:
+            if pool & set(ws.split()):
+                if float(pos[1]) > 1.6 and ent not in ("swoop",):
+                    return "swoop", idle
+                return ent, idle
+    if float(pos[1]) > 1.6:
+        return "swoop", "hover"
+    for k, names in ENTRANCES.items():
+        if m in names:
+            return k, "turn"
+    return "pop", "turn"
 
 
 def entrance_for(model, pos=(0, 0, 0)):
-    m = str(model or "")
-    if m.startswith("icon:"):
-        return "flip"
-    if m in MD.PEOPLE_STYLE:
-        return "hop"
-    if float(pos[1]) > 1.6:
-        return "swoop"
-    for k, names in ENTRANCES.items():
-        if m in names:
-            return k
-    return "pop"
+    return behavior_for(model, pos)[0]
 
 
 GLIDE = 1.1  # seconds a camera glide between two shots takes
@@ -188,7 +239,7 @@ class Obj:
         self.radius = 0.5       # footprint on the floor (set by the layout)
         self._static = None
         self._checked = False
-        self.entrance = entrance_for(model, pos)
+        self.entrance, self.idle = behavior_for(model, pos)
         self.phase = (sum(map(ord, str(model))) % 628) / 100.0 + float(pos[0])   # idle motion out of step
         self.side = -1.0 if float(pos[0]) > 0 else 1.0                          # swoop in from the outside
 
@@ -649,7 +700,7 @@ class Scene:
                 rot[1] += 3.0 * math.sin(t * 0.45 + ph)
                 rot[2] += 0.8 * math.sin(t * 0.9 + ph)
             elif o.meshes_fn is None or getattr(o, "kinetic", False):
-                rot[1] += 4.0 * math.sin(t * 0.35 + ph)
+                pos, rot, sc = self._idle(o, t, pos, rot, sc)
         base = o.base_meshes(max(0.0, t))
         out = []
         sc = tuple(float(x) for x in np.maximum(np.asarray(sc, np.float32), 0.001))
@@ -748,6 +799,35 @@ class Scene:
             self.objs.append(o)
             x += w * sc + gap * sc
 
+    def _idle(self, o, t, pos, rot, sc):
+        """Small, endless motion that fits what the thing is (see BEHAVIORS)."""
+        ph, idle = o.phase, getattr(o, "idle", "turn")
+        pos = pos.copy()
+        if idle == "showcase":        # coins, gems, trophies: turn round and float, like on a display
+            rot[1] += t * 40.0 + ph * 30
+            pos[1] += 0.07 * (1 + math.sin(t * 2.0 + ph))
+        elif idle == "sway":          # trees and plants in a breeze (they bend from the ground)
+            rot[2] += 2.4 * math.sin(t * 1.3 + ph)
+            rot[0] += 1.2 * math.sin(t * 0.9 + ph * 1.7)
+        elif idle == "float":         # boats on water
+            pos[1] += 0.05 * math.sin(t * 1.6 + ph)
+            rot[2] += 3.0 * math.sin(t * 1.2 + ph)
+            rot[0] += 1.8 * math.sin(t * 0.9 + ph)
+        elif idle == "hover":         # aircraft, drones, birds
+            pos[1] += 0.09 * math.sin(t * 1.8 + ph)
+            rot[2] += 2.5 * math.sin(t * 1.1 + ph)
+        elif idle == "engine":        # parked vehicles: an idling engine's shiver
+            pos[1] += 0.006 * (1 + math.sin(t * 38.0 + ph))
+            rot[2] += 0.3 * math.sin(t * 31.0 + ph)
+        elif idle == "breathe":       # animals and characters from packs
+            sc = sc * np.array([1.0, 1.0 + 0.015 * math.sin(t * 1.9 + ph), 1.0], np.float32)
+            rot[1] += 6.0 * math.sin(t * 0.5 + ph)
+        elif idle == "still":         # buildings, rocks: they don't move
+            pass
+        else:
+            rot[1] += 4.0 * math.sin(t * 0.35 + ph)
+        return pos, rot, sc
+
     def _entrance(self, o, lt, pos, rot, sc):
         style = o.entrance
         k = max(0.0, lt) / ENTRANCE_TIME.get(style, 0.45)
@@ -765,6 +845,16 @@ class Scene:
         elif style == "hop":
             pos[1] += 0.45 * math.sin(math.pi * min(1.0, k))
             sc = sc * ease_back(min(1.0, k * 1.5))
+        elif style == "drive_in":    # rolls in from the side and settles on its springs
+            e = ease_out(k)
+            pos[0] += -3.6 * o.side * (1 - e)
+            rot[2] += 2.5 * o.side * math.sin(math.pi * min(1.0, k * 1.2)) * (1 - e)
+            pos[1] += 0.03 * math.sin(math.pi * max(0.0, (k - 0.75) / 0.25)) if k > 0.75 else 0.0
+        elif style == "float_in":    # comes up from the water line, rocking
+            e = ease_out(k)
+            pos[1] -= 0.6 * (1 - e)
+            rot[2] += 8.0 * math.sin(k * 9) * (1 - e)
+            sc = sc * min(1.0, 0.3 + 1.6 * k)
         elif style == "swoop":
             e = ease_out(k)
             pos += np.array([-2.6 * o.side, 2.2, 0], np.float32) * (1 - e)
