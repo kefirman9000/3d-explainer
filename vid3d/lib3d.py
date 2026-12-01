@@ -1,4 +1,4 @@
-"""Your 3D model library: free CC0 models (.glb / .obj) used in scenes next to the built-in kit.
+"""Your 3D model library: free CC0 models (.glb / .gltf / .obj) used in scenes next to the built-in kit.
 
 - Drop model packs into the `models3d` folder (zips are unpacked automatically). Good CC0 sources (free for
   monetized videos, no credit needed): Kenney (kenney.nl/assets), Quaternius (quaternius.com),
@@ -22,10 +22,19 @@ import numpy as np
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FOLDER = os.path.join(APP_DIR, "models3d")
 INDEX = os.path.join(FOLDER, "_index.json")
-EXTS = (".glb", ".obj")
+EXTS = (".glb", ".gltf", ".obj")
+BROKEN = os.path.join(FOLDER, "_broken.json")   # models that were checked and can't be drawn (left out)
+
+# what may come out of a model pack's zip: models, their materials and textures, and license/readme text.
+# Anything else (programs, scripts, shortcuts...) is never unpacked, so a pack can't bring anything that runs.
+SAFE_EXTS = (".glb", ".gltf", ".bin", ".obj", ".mtl", ".png", ".jpg", ".jpeg", ".webp", ".tga", ".bmp",
+             ".txt", ".md", ".json", ".url")
+MAX_FILE = 200 * 1024 * 1024        # one unpacked file
+MAX_TOTAL = 2 * 1024 * 1024 * 1024  # a whole pack unpacked
+MAX_FILES = 20000
 SETTINGS = {"key": "", "online": False, "allow_ccby": False}
 CREDITS = {}   # path -> credit line (CC-BY models)
-_STOP = {"model", "low", "poly", "lowpoly", "free", "cc0", "kenney", "quaternius", "pack", "glb", "obj", "fbx",
+_STOP = {"packs", "model", "low", "poly", "lowpoly", "free", "cc0", "kenney", "quaternius", "pack", "glb", "obj", "fbx",
          "the", "and", "with", "of", "a", "an", "v1", "v2", "final", "export", "models", "assets", "asset"}
 SIZES = [  # tags -> target height
     (("building", "house", "tower", "skyscraper", "castle", "church", "barn", "factory", "temple"), 2.6),
@@ -42,7 +51,54 @@ def _words(text):
     return [w for w in re.findall(r"[a-z]+", t.lower()) if w not in _STOP and len(w) > 1]
 
 
+def safe_extract(zip_path, dest, log=print):
+    """Unpack only model, texture and text files from a zip into dest. Paths that try to leave dest, programs,
+    scripts and suspiciously huge files are skipped. Returns (files unpacked, files skipped)."""
+    dest_abs = os.path.realpath(dest)
+    done = skipped = 0
+    total = 0
+    with zipfile.ZipFile(zip_path) as z:
+        infos = z.infolist()
+        if len(infos) > MAX_FILES:
+            raise ValueError(f"too many files in the zip ({len(infos)})")
+        for info in infos:
+            name = info.filename.replace("\\", "/")
+            if info.is_dir():
+                continue
+            parts = [p for p in name.split("/") if p not in ("", ".")]
+            if not parts or any(p == ".." for p in parts) or name.startswith("/") or ":" in parts[0]:
+                skipped += 1
+                continue
+            if not parts[-1].lower().endswith(SAFE_EXTS) or parts[-1].startswith("."):
+                skipped += 1
+                continue
+            if info.file_size > MAX_FILE or (info.compress_size and info.file_size / info.compress_size > 400):
+                skipped += 1
+                continue
+            total += info.file_size
+            if total > MAX_TOTAL:
+                raise ValueError("the pack is too big once unpacked")
+            out = os.path.realpath(os.path.join(dest_abs, *parts))
+            if not out.startswith(dest_abs + os.sep):
+                skipped += 1
+                continue
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            with z.open(info) as src, open(out, "wb") as dst:
+                left = MAX_FILE
+                while True:
+                    chunk = src.read(1 << 20)
+                    if not chunk:
+                        break
+                    left -= len(chunk)
+                    if left < 0:
+                        raise ValueError("a file in the zip is bigger than it says")
+                    dst.write(chunk)
+            done += 1
+    return done, skipped
+
+
 def unpack_zips(log=print):
+    """Zips you put in the models3d folder yourself are unpacked (safely) next to them."""
     if not os.path.isdir(FOLDER):
         return 0
     n = 0
@@ -52,25 +108,35 @@ def unpack_zips(log=print):
             if os.path.isdir(dest):
                 continue
             try:
-                with zipfile.ZipFile(os.path.join(FOLDER, f)) as z:
-                    z.extractall(dest)
+                got, skipped = safe_extract(os.path.join(FOLDER, f), dest, log)
                 n += 1
-                log(f"  unpacked {f}")
+                log(f"  unpacked {f} ({got} files" + (f", {skipped} other files left out)" if skipped else ")"))
             except Exception as e:
                 log(f"  couldn't unpack {f}: {e}")
     return n
+
+
+def broken():
+    try:
+        with open(BROKEN, encoding="utf-8") as f:
+            return set(json.load(f))
+    except Exception:
+        return set()
 
 
 def build_index(log=print):
     os.makedirs(FOLDER, exist_ok=True)
     unpack_zips(log)
     items = []
+    bad = broken()
     for root, _, files in os.walk(FOLDER):
         for f in files:
             if not f.lower().endswith(EXTS):
                 continue
             p = os.path.join(root, f)
             rel = os.path.relpath(p, FOLDER)
+            if rel.replace("\\", "/") in bad:
+                continue
             parts = rel.replace("\\", "/").split("/")
             name_words = _words(os.path.splitext(f)[0])
             tags = sorted(set(_words(" ".join(parts[:-1]))) - set(name_words))
@@ -84,9 +150,10 @@ def build_index(log=print):
                     meta = {}
             items.append({"path": rel, "name": " ".join(name_words), "tags": tags, "credit": meta.get("credit", ""),
                           "license": meta.get("license", "")})
-    # prefer .glb over .obj of the same model
+    # prefer .glb, then .gltf, then .obj of the same model (packs often ship all three)
+    rank = {".glb": 0, ".gltf": 1, ".obj": 2}
     seen, out = {}, []
-    for it in sorted(items, key=lambda x: (x["path"].lower().endswith(".obj"), x["path"])):
+    for it in sorted(items, key=lambda x: (rank.get(os.path.splitext(x["path"])[1].lower(), 3), x["path"])):
         k = (it["name"], " ".join(it["tags"]))
         if k in seen:
             continue
@@ -244,6 +311,8 @@ _NC = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
 def _accessor(gl, bin_, i):
     a = gl["accessors"][i]
     bv = gl["bufferViews"][a["bufferView"]]
+    if isinstance(bin_, (list, tuple)):   # .gltf: one or more separate buffers
+        bin_ = bin_[bv.get("buffer", 0)]
     dt = np.dtype(_CT[a["componentType"]])
     nc = _NC[a["type"]]
     off = bv.get("byteOffset", 0) + a.get("byteOffset", 0)
@@ -261,16 +330,34 @@ def _accessor(gl, bin_, i):
     return arr
 
 
-def _image(gl, bin_, tex_i):
+def _image(gl, bin_, tex_i, base_dir=None):
     from PIL import Image
     try:
         src = gl["textures"][tex_i]["source"]
         im = gl["images"][src]
-        bv = gl["bufferViews"][im["bufferView"]]
-        data = bin_[bv.get("byteOffset", 0): bv.get("byteOffset", 0) + bv["byteLength"]]
+        if "uri" in im:
+            data = _uri_bytes(im["uri"], base_dir)
+        else:
+            bv = gl["bufferViews"][im["bufferView"]]
+            buf = bin_[bv.get("buffer", 0)] if isinstance(bin_, (list, tuple)) else bin_
+            data = buf[bv.get("byteOffset", 0): bv.get("byteOffset", 0) + bv["byteLength"]]
         return np.asarray(Image.open(io.BytesIO(data)).convert("RGB"), np.float64) / 255.0
     except Exception:
         return None
+
+
+def _uri_bytes(uri, base_dir):
+    """A glTF file reference: embedded base64 data, or a file next to the .gltf (never outside its folder)."""
+    import base64
+    from urllib.parse import unquote
+    if uri.startswith("data:"):
+        return base64.b64decode(uri.split(",", 1)[1])
+    base = os.path.realpath(base_dir or ".")
+    p = os.path.realpath(os.path.join(base, unquote(uri)))
+    if not (p == base or p.startswith(base + os.sep)) or not os.path.isfile(p):
+        raise ValueError("missing or outside file: " + uri)
+    with open(p, "rb") as f:
+        return f.read()
 
 
 def _sample(img, uv):
@@ -299,6 +386,19 @@ def load_glb(path):
         off += 8 + ln
     if gl is None:
         raise ValueError("no glTF JSON")
+    return _load_gl(gl, bin_, os.path.dirname(path))
+
+
+def load_gltf(path):
+    """A .gltf file (JSON) with its .bin buffers and textures next to it."""
+    with open(path, encoding="utf-8") as f:
+        gl = json.load(f)
+    base = os.path.dirname(path)
+    bufs = [_uri_bytes(b["uri"], base) if b.get("uri") else b"" for b in gl.get("buffers", [])]
+    return _load_gl(gl, bufs, base)
+
+
+def _load_gl(gl, bin_, base_dir):
     images = {}
     V, F, C = [], [], []
     base = 0
@@ -326,7 +426,7 @@ def load_glb(path):
                 elif "baseColorTexture" in pbr and "TEXCOORD_0" in prim["attributes"]:
                     ti = pbr["baseColorTexture"]["index"]
                     if ti not in images:
-                        images[ti] = _image(gl, bin_, ti)
+                        images[ti] = _image(gl, bin_, ti, base_dir)
                     if images[ti] is not None:
                         uv = _accessor(gl, bin_, prim["attributes"]["TEXCOORD_0"])
                         cols = _sample(images[ti], uv[tris].mean(axis=1)) * factor
@@ -424,7 +524,9 @@ def load(path):
             return z["v"], z["f"], z["c"]
     except Exception:
         pass
-    v, f, c = load_glb(path) if path.lower().endswith(".glb") else load_obj(path)
+    low = path.lower()
+    v, f, c = load_glb(path) if low.endswith(".glb") else (load_gltf(path) if low.endswith(".gltf") else
+                                                           load_obj(path))
     lo, hi = v.min(axis=0), v.max(axis=0)
     size = hi - lo
     words = set(_words(os.path.relpath(path, FOLDER) if path.startswith(FOLDER) else os.path.basename(path)))

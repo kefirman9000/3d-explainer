@@ -516,11 +516,17 @@ class App(tk.Tk):
 
         def on_drop(e):
             for p in self.tk.splitlist(e.data):
+                if p.lower().endswith(".zip") and os.path.isfile(p):
+                    if messagebox.askyesno("3D models", f"Install {os.path.basename(p)} as a 3D model pack? Only "
+                                                        "its models and textures are unpacked.", parent=self):
+                        self.install_pack_zip(p)
+                    break
                 if self.use_song(p):
                     break
             else:
-                messagebox.showinfo("Music", "Drop an audio file (mp3, wav, m4a, ogg, flac) to use it as the "
-                                             "video's music.", parent=self)
+                messagebox.showinfo("Drop a file", "Drop an audio file (mp3, wav, m4a, ogg, flac) to use it as the "
+                                                   "video's music, or a .zip of 3D models to add them to your "
+                                                   "library.", parent=self)
             return e.action
 
         def walk(w):
@@ -816,7 +822,7 @@ class App(tk.Tk):
         mb.pack(fill="x")
         ttk.Button(mb, text="📂 Open my models folder", command=self.open_models).pack(side="left")
         ttk.Button(mb, text="⟳ Rescan", command=self.rescan_models).pack(side="left", padx=4)
-        ttk.Button(mb, text="Get free packs…", command=self.model_sites).pack(side="left")
+        ttk.Button(mb, text="📦 Free asset packs…", command=self.model_sites).pack(side="left")
         self.models_info = tk.StringVar(value="")
         ttk.Label(md, textvariable=self.models_info, foreground=theme.MUTED).pack(anchor="w", pady=(4, 0))
         ttk.Checkbutton(md, text="Search Poly Pizza for objects the kit doesn't have",
@@ -2070,15 +2076,192 @@ class App(tk.Tk):
         self.run_bg("Scanning your 3D models", job, done)
 
     def model_sites(self):
-        if messagebox.askyesno("Free 3D models", "Open the free CC0 model sites?\n\nKenney, Quaternius and Poly Pizza "
-                               "(CC0 filter). Download packs (.zip is fine) into your models folder, then press "
-                               "Rescan. CC0 models are free for monetized videos, no credit needed."):
-            for u in ("https://kenney.nl/assets/category:3D", "https://quaternius.com/",
-                      "https://poly.pizza/search?license=CC0"):
-                webbrowser.open(u)
-            self.open_models()
+        """Free CC0 3D asset packs: download straight into your library, see what's usable, remove, or install a
+        zip you downloaded yourself."""
+        from vid3d import assetpacks as AP
+        win = tk.Toplevel(self)
+        win.title("Free 3D asset packs")
+        win.geometry(self._scaled(1080, 760))
+        head = ttk.Frame(win, padding=(14, 12, 14, 4))
+        head.pack(fill="x")
+        ttk.Label(head, text="Free 3D asset packs", style="H.TLabel").pack(anchor="w")
+        ttk.Label(head, text="All CC0: free for monetized videos, no credit needed. Downloaded only from kenney.nl "
+                             "and opengameart.org; only models and textures are unpacked (nothing that runs), into "
+                             "your models3d folder. After a download every model is checked, and the AI writer can "
+                             "use the ones that work.", foreground=theme.MUTED, wraplength=self._px(1040),
+                  justify="left").pack(anchor="w", pady=(2, 0))
+        outer = ttk.Frame(win)
+        outer.pack(fill="both", expand=True, padx=14, pady=6)
+        cv = tk.Canvas(outer, highlightthickness=0, background=theme.SHEET_BG)
+        sb = ttk.Scrollbar(outer, orient="vertical", command=cv.yview)
+        cv.configure(yscrollcommand=sb.set)
+        cv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        inner = ttk.Frame(cv, padding=4)
+        cv.create_window(0, 0, window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+        cv.bind("<MouseWheel>", lambda e: cv.yview_scroll(int(-e.delta / 120), "units"))
+        rows, busy = {}, {"pid": None}
+        jobs = queue.Queue()
+        alive = {"on": True}
 
-    # ------------------------------------------------------------------ projects
+        def status_text(pid):
+            info = AP.installed().get(pid)
+            if pid == busy["pid"]:
+                return rows[pid]["status"].cget("text")
+            if not info:
+                return "Not installed"
+            ck = info.get("check") or {}
+            txt = f"✓ {ck.get('usable', 0)} models ready"
+            if ck.get("broken"):
+                txt += f" · {ck['broken']} couldn't be read (left out)"
+            if not ck.get("total") and info.get("fbx"):
+                txt = "⚠ only FBX models (not readable) — get its glTF/OBJ version"
+            return txt
+
+        def refresh():
+            if not alive["on"]:
+                return
+            have = AP.installed()
+            for pid, w in rows.items():
+                w["status"].configure(text=status_text(pid),
+                                      foreground=theme.OK if pid in have else theme.MUTED)
+                w["get"].configure(text="⟳ Download again" if pid in have else "⬇ Download",
+                                   state="disabled" if busy["pid"] else "normal")
+                w["rm"].configure(state="normal" if pid in have and not busy["pid"] else "disabled")
+            n = sum(int((i.get("check") or {}).get("usable", 0)) for i in have.values())
+            total.set(f"{len(have)} pack(s) installed · {n} models from packs in your library")
+
+        def worker():
+            while alive["on"]:
+                try:
+                    fn = jobs.get(timeout=0.3)
+                except queue.Empty:
+                    continue
+                fn()
+        threading.Thread(target=worker, daemon=True).start()
+
+        def say(pid, text):
+            self.q.put(("call", lambda: (rows[pid]["status"].configure(text=text) if pid in rows and alive["on"]
+                                         else None)))
+
+        def run(pid, label, fn):
+            if busy["pid"]:
+                return
+            busy["pid"] = pid
+            if pid in rows:
+                rows[pid]["status"].configure(text=label)
+            refresh()
+
+            def job():
+                try:
+                    fn()
+                    msg = None
+                except Exception as e:
+                    msg = str(e)[:220]
+                busy["pid"] = None
+
+                def after():
+                    if msg:
+                        self.log(f"Asset pack: {msg}")
+                        if alive["on"]:
+                            messagebox.showwarning("Asset pack", msg, parent=win)
+                    if alive["on"]:
+                        refresh()
+                        from vid3d import lib3d
+                        self.models_info.set(f"{lib3d.count()} models in your library")
+                self.q.put(("call", after))
+            jobs.put(job)
+
+        def get(pid):
+            run(pid, "⬇ Downloading…", lambda: AP.download(
+                pid, self.log, progress=lambda f: say(pid, f"⬇ Downloading… {int(f * 100)}%")))
+
+        def rm(pid):
+            if messagebox.askyesno("Remove pack", f"Remove {AP.PACKS.get(pid, {}).get('name', pid)} from your "
+                                                  "library?", parent=win):
+                run(pid, "Removing…", lambda: AP.remove(pid))
+
+        def check_all():
+            def fn():
+                for pid in AP.installed():
+                    say(pid, "Checking…") if pid in rows else None
+                    AP.check(pid, self.log)
+            run(next(iter(AP.installed()), "_all"), "Checking…", fn)
+
+        def own_zip():
+            p = filedialog.askopenfilename(parent=win, title="A 3D model pack you downloaded",
+                                           filetypes=[("Zip", "*.zip")])
+            if p:
+                self.install_pack_zip(p, after=lambda: build_rows() if alive["on"] else None)
+
+        def build_rows():
+            for w in inner.winfo_children():
+                w.destroy()
+            rows.clear()
+            entries = list(AP.PACKS.values()) + [dict(i, own=True) for pid, i in AP.installed().items()
+                                                  if pid not in AP.PACKS]
+            last = None
+            for r, pk in enumerate(entries):
+                pid = pk["id"]
+                if pk["author"] != last:
+                    ttk.Label(inner, text=("Your own packs" if pk.get("own") else pk["author"]),
+                              font=(theme.FAMILY, 11, "bold")).grid(row=2 * r, column=0, columnspan=4, sticky="w",
+                                                                     pady=(10, 2))
+                    last = pk["author"]
+                fr = ttk.Frame(inner, padding=(6, 3))
+                fr.grid(row=2 * r + 1, column=0, sticky="ew")
+                ttk.Label(fr, text=pk["name"], width=25, font=(theme.FAMILY, 10, "bold")).pack(side="left")
+                ttk.Label(fr, text=(pk.get("about") or "") + (f" · ~{pk['models']} models" if pk.get("models")
+                                                              else ""), width=50, foreground=theme.MUTED).pack(
+                    side="left")
+                st = ttk.Label(fr, text="", width=34)
+                st.pack(side="left", padx=6)
+                b_get = ttk.Button(fr, text="⬇ Download", style="Small.TButton", command=lambda p=pid: get(p))
+                if not pk.get("own"):
+                    b_get.pack(side="left")
+                b_rm = ttk.Button(fr, text="🗑", width=3, style="Small.TButton", command=lambda p=pid: rm(p))
+                b_rm.pack(side="left", padx=4)
+                if pk.get("page"):
+                    ttk.Button(fr, text="Page ↗", style="Small.TButton",
+                               command=lambda u=pk["page"]: webbrowser.open(u)).pack(side="left")
+                rows[pid] = {"status": st, "get": b_get, "rm": b_rm}
+            refresh()
+
+        bar = ttk.Frame(win, padding=12)
+        bar.pack(fill="x")
+        total = tk.StringVar(value="")
+        ttk.Label(bar, textvariable=total, foreground=theme.MUTED).pack(side="left")
+
+        def close():
+            alive["on"] = False
+            win.destroy()
+        ttk.Button(bar, text="Close", command=close).pack(side="right")
+        ttk.Button(bar, text="📂 Open models folder", command=self.open_models).pack(side="right", padx=6)
+        ttk.Button(bar, text="✓ Check all packs", command=check_all).pack(side="right")
+        ttk.Button(bar, text="📦 Install a zip I downloaded…", command=own_zip).pack(side="right", padx=6)
+        win.protocol("WM_DELETE_WINDOW", close)
+        build_rows()
+
+    def install_pack_zip(self, path, after=None):
+        """A model pack zip you downloaded yourself (or dropped on the window): unpacked safely and checked."""
+        def job():
+            from vid3d import assetpacks as AP
+            return AP.install_zip(path, log=self.log)
+
+        def done(rep):
+            if rep is None:
+                return
+            from vid3d import lib3d
+            self.models_info.set(f"{lib3d.count()} models in your library")
+            messagebox.showinfo("3D models", f"{rep['usable']} model(s) from {os.path.basename(path)} are ready to "
+                                             "use" + (f"; {rep['broken']} couldn't be read" if rep['broken'] else "")
+                                + (". This pack has only FBX models, which the app can't read: download its glTF "
+                                   "or OBJ version." if not rep['total'] and rep['unsupported'] else "."))
+            if after:
+                after()
+        self.run_bg("Installing the model pack", job, done)
+
     def new_project(self):
         if self.project and not messagebox.askyesno("New project", "Start a new, empty project? (the current one "
                                                                    "is saved first)"):

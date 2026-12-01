@@ -16,6 +16,8 @@ The 3D is drawn by code on your PC: on your **graphics card** when it can, with 
 | **Approve the scenes:** keep, redo (as often as you like), go back, switch 2D/3D, edit | **4 Look:** headlines, music, real pictures, your 3D model library and the 3D kit |
 | ![Render tab](docs/screenshots/render.png) | ![Script tab](docs/screenshots/script.png) |
 | **5 Render:** resolution, renderer, camera cuts, depth of field, variety, motion blur, mood and more | **1 Script:** the AI writer, topic ideas and the script |
+| ![Free asset packs](docs/screenshots/asset_packs.png) | |
+| **📦 Free asset packs:** download CC0 model packs into your library, see how many models are ready | |
 
 What comes out:
 
@@ -108,6 +110,8 @@ It looks and works like Stick Explainer, in light or dark mode (🌙 in the top 
 - **Effects:** confetti, sparks, sparkles, smoke, steam, dust, rain, snow, falling leaves or money, explosions, fireworks, bubbles, splashes and hearts.
 - **Solid 3D text** for years, numbers and titles.
 - **People that interact:** someone can walk over to someone else, point at things, talk with gestures, look at or wave at another object.
+- **📦 Free asset packs, inside the app** (Look tab › 3D models): 20 free CC0 packs from Kenney, Quaternius and KayKit (cities, cars, furniture, nature, food, space, castles, pirates, fantasy props, sci-fi and more). Press **⬇ Download** and the pack goes straight into your library. Every model is then checked, and the window shows how many are ready to use, so the AI writer can put them in scenes. **Install a zip I downloaded…** (or drop a .zip on the window) adds any other pack. Models can be .glb, .gltf or .obj.
+  - **Safe:** downloads come only over https from kenney.nl and opengameart.org, only .zip files, and only models, textures and text are unpacked. Programs, scripts and shortcuts in a zip are never unpacked, nothing is written outside the `models3d` folder, and nothing downloaded is ever run.
 - **Free CC0 3D model library:** drop Kenney, Quaternius or Poly Pizza packs (.glb, .obj or whole .zip files) into the `models3d` folder. The AI writer can then use thousands more objects. With a free Poly Pizza API key, anything missing is searched for and downloaded automatically: CC0 only, unless you allow CC-BY, which is then credited for you.
 - **Icons for everything else:** anything the kit and your library don't have ("gavel", "vote", "justice", "password", "wifi"…) is shown as a 3D sign with a matching icon from the 2,000+ [Lucide](https://lucide.dev) icons (ISC license, free for monetized videos), the same set Stick Explainer uses.
 - **Real pictures, like Stick Explainer**, from Wikimedia Commons, NASA, Openverse, the Smithsonian and the Met:

@@ -1,0 +1,266 @@
+"""Free 3D asset packs you can download from inside the app (all CC0: free for monetized videos, no credit needed).
+
+Safety (and why antivirus programs have nothing to object to):
+- Only https downloads, only from the packs' own sites (kenney.nl, opengameart.org), only .zip files.
+- A pack is unpacked with lib3d.safe_extract: only models, textures and text come out; programs, scripts and
+  shortcuts never do, and nothing can be written outside the models3d folder.
+- Nothing downloaded is ever run. The app only reads the model files to draw them.
+
+Each pack's download link is read from its page when you press Download, so it keeps working when the site
+renames its files. If a site changes, "Open page" + "Install a zip I downloaded…" always works.
+"""
+import json
+import os
+import re
+import shutil
+import time
+from urllib.parse import urljoin, urlparse
+
+from . import lib3d
+
+ALLOWED_HOSTS = {"kenney.nl", "www.kenney.nl", "opengameart.org", "www.opengameart.org"}
+MAX_DOWNLOAD = 400 * 1024 * 1024
+UA = {"User-Agent": "3DExplainer/1.0 (desktop app; https://github.com/kefirman9000/3d-explainer)"}
+PACK_INFO = "_pack.json"
+
+# (id, name, author, page, what's in it, rough model count, zip file name hint)
+CATALOG = [
+    ("kenney-city-commercial", "City Kit (Commercial)", "Kenney", "https://kenney.nl/assets/city-kit-commercial",
+     "Shops, offices and city buildings", 50, "city-kit-commercial"),
+    ("kenney-city-suburban", "City Kit (Suburban)", "Kenney", "https://kenney.nl/assets/city-kit-suburban",
+     "Houses, fences, trees for neighbourhoods", 40, "city-kit-suburban"),
+    ("kenney-city-roads", "City Kit (Roads)", "Kenney", "https://kenney.nl/assets/city-kit-roads",
+     "Roads, crossings, bridges, lights", 60, "city-kit-roads"),
+    ("kenney-car", "Car Kit", "Kenney", "https://kenney.nl/assets/car-kit",
+     "Cars, trucks, buses, police, taxi, ambulance", 40, "car-kit"),
+    ("kenney-furniture", "Furniture Kit", "Kenney", "https://kenney.nl/assets/furniture-kit",
+     "Rooms: chairs, tables, beds, kitchen, bathroom", 140, "furniture-kit"),
+    ("kenney-nature", "Nature Kit", "Kenney", "https://kenney.nl/assets/nature-kit",
+     "Trees, rocks, plants, cliffs, paths", 330, "nature-kit"),
+    ("kenney-food", "Food Kit", "Kenney", "https://kenney.nl/assets/food-kit",
+     "Fruit, vegetables, meals, drinks, cutlery", 200, "food-kit"),
+    ("kenney-space", "Space Kit", "Kenney", "https://kenney.nl/assets/space-kit",
+     "Rockets, bases, rovers, astronauts, terrain", 150, "space-kit"),
+    ("kenney-castle", "Castle Kit", "Kenney", "https://kenney.nl/assets/castle-kit",
+     "Walls, towers, gates, siege weapons", 70, "castle-kit"),
+    ("kenney-pirate", "Pirate Kit", "Kenney", "https://kenney.nl/assets/pirate-kit",
+     "Ships, cannons, treasure, palm islands", 70, "pirate-kit"),
+    ("kenney-survival", "Survival Kit", "Kenney", "https://kenney.nl/assets/survival-kit",
+     "Tents, tools, campfire, crates, barrels", 80, "survival-kit"),
+    ("kenney-holiday", "Holiday Kit", "Kenney", "https://kenney.nl/assets/holiday-kit",
+     "Christmas trees, presents, snowmen, lights", 100, "holiday-kit"),
+    ("quaternius-food", "Low Poly Food Pack", "Quaternius", "https://opengameart.org/content/low-poly-food-pack",
+     "100+ foods and drinks", 100, ""),
+    ("quaternius-rpg", "Low Poly RPG Pack", "Quaternius", "https://opengameart.org/content/low-poly-rpg-pack",
+     "Swords, shields, potions, gold, gems", 100, ""),
+    ("quaternius-nature", "Stylized Nature MegaKit", "Quaternius",
+     "https://opengameart.org/content/stylized-nature-megakit", "110+ trees, flowers, rocks, mushrooms", 110, ""),
+    ("quaternius-fantasy-props", "Fantasy Props MegaKit", "Quaternius",
+     "https://opengameart.org/content/fantasy-props-megakit", "Furniture, market stalls, barrels, weapons", 200, ""),
+    ("quaternius-scifi", "Sci-Fi Essentials Kit", "Quaternius",
+     "https://opengameart.org/content/sci-fi-essentials-kit", "Robots, aliens, guns, holograms, planets", 60, ""),
+    ("kaykit-minigame", "Mini Game Variety Pack", "KayKit (Kay Lousberg)",
+     "https://opengameart.org/content/kaykit-mini-game-variety-pack-10", "Hearts, stars, bombs, coins, props", 100,
+     ""),
+    ("kaykit-medieval", "Medieval Builder Pack", "KayKit (Kay Lousberg)",
+     "https://opengameart.org/content/kaykit-medieval-builder-pack-10", "Castles, houses, walls, towers", 150, ""),
+    ("kaykit-dungeon", "Dungeon Pack", "KayKit (Kay Lousberg)",
+     "https://opengameart.org/content/kaykit-dungeon-pack-10", "Dungeon walls, chests, torches, furniture", 120,
+     ""),
+]
+PACKS = {p[0]: dict(zip(("id", "name", "author", "page", "about", "models", "hint"), p)) for p in CATALOG}
+
+
+def folder_of(pid):
+    return os.path.join(lib3d.FOLDER, "packs", pid)
+
+
+def _host_ok(url):
+    u = urlparse(url)
+    return u.scheme == "https" and u.hostname in ALLOWED_HOSTS
+
+
+def _get(url, **kw):
+    import requests
+    if not _host_ok(url):
+        raise ValueError(f"not an allowed download site: {url}")
+    r = requests.get(url, headers=UA, timeout=kw.pop("timeout", 30), allow_redirects=False, **kw)
+    hops = 0
+    while r.is_redirect and hops < 5:          # follow redirects only within the allowed sites
+        nxt = urljoin(url, r.headers.get("Location", ""))
+        if not _host_ok(nxt):
+            raise ValueError(f"the download tried to go to another site: {nxt}")
+        url, hops = nxt, hops + 1
+        r = requests.get(url, headers=UA, timeout=30, allow_redirects=False, **kw)
+    r.raise_for_status()
+    return r
+
+
+def zip_links(html, base):
+    """Every .zip link on a page, absolute, on the allowed sites."""
+    out = []
+    for m in re.finditer(r"""href\s*=\s*["']([^"']+?\.zip)(?:\?[^"']*)?["']""", html or "", re.I):
+        u = urljoin(base, m.group(1).replace("&amp;", "&"))
+        if _host_ok(u) and u not in out:
+            out.append(u)
+    return out
+
+
+def resolve(pack):
+    """The pack's current download link, read from its page."""
+    html = _get(pack["page"]).text
+    links = zip_links(html, pack["page"])
+    if not links:
+        raise ValueError("no download link found on the pack's page (the site may have changed) — use Open page "
+                         "and then 'Install a zip I downloaded…'")
+    hint = (pack.get("hint") or "").lower()
+    links.sort(key=lambda u: (hint not in u.lower() if hint else False, "source" in u.lower(), len(u)))
+    return links[0]
+
+
+def download(pid, log=print, progress=None, cancel=None):
+    """Download and install a pack. Returns the install report (see check)."""
+    pack = PACKS[pid]
+    url = resolve(pack)
+    log(f"Downloading {pack['name']} ({pack['author']})…")
+    tmp_dir = os.path.join(lib3d.FOLDER, "_downloads")
+    os.makedirs(tmp_dir, exist_ok=True)
+    part = os.path.join(tmp_dir, pid + ".zip.part")
+    r = _get(url, stream=True, timeout=60)
+    total = int(r.headers.get("Content-Length") or 0)
+    if total > MAX_DOWNLOAD:
+        raise ValueError(f"the pack is unusually big ({total // 1048576} MB)")
+    got = 0
+    with open(part, "wb") as f:
+        for chunk in r.iter_content(1 << 20):
+            if cancel and cancel():
+                f.close()
+                os.remove(part)
+                raise RuntimeError("Cancelled")
+            got += len(chunk)
+            if got > MAX_DOWNLOAD:
+                raise ValueError("the download is bigger than any model pack should be")
+            f.write(chunk)
+            if progress and total:
+                progress(got / total)
+    zpath = os.path.join(tmp_dir, pid + ".zip")
+    os.replace(part, zpath)
+    try:
+        return install_zip(zpath, pid, pack, log)
+    finally:
+        try:
+            os.remove(zpath)
+        except OSError:
+            pass
+
+
+def install_zip(zip_path, pid=None, pack=None, log=print):
+    """Install a pack from a zip (downloaded here, or one you downloaded yourself): safely unpacked into
+    models3d/packs/<name>, then checked. Returns the check report."""
+    import zipfile
+    if not zipfile.is_zipfile(zip_path):
+        raise ValueError("that file isn't a zip")
+    if pid is None:
+        base = re.sub(r"[^a-z0-9]+", "-", os.path.splitext(os.path.basename(zip_path))[0].lower()).strip("-")
+        pid = "my-" + (base or "pack")
+        pack = {"id": pid, "name": os.path.splitext(os.path.basename(zip_path))[0], "author": "your download",
+                "page": "", "about": ""}
+    dest = folder_of(pid)
+    if os.path.isdir(dest):
+        shutil.rmtree(dest)
+    os.makedirs(dest, exist_ok=True)
+    got, skipped = lib3d.safe_extract(zip_path, dest, log)
+    with zipfile.ZipFile(zip_path) as z:
+        fbx = sum(1 for n in z.namelist() if n.lower().endswith(".fbx"))
+    info = {k: pack.get(k, "") for k in ("id", "name", "author", "page", "about")}
+    info.update(installed=time.strftime("%Y-%m-%d"), license="CC0" if pid in PACKS else "check the pack's license",
+                files=got, skipped=skipped, fbx=fbx)
+    with open(os.path.join(dest, PACK_INFO), "w", encoding="utf-8") as f:
+        json.dump(info, f, indent=1)
+    log(f"  unpacked {got} files" + (f" ({skipped} other files left out: not models or textures)" if skipped else ""))
+    return check(pid, log)
+
+
+def models_in(dest):
+    """Model files in a folder, one per model (prefer .glb, then .gltf, then .obj when a pack ships several)."""
+    rank = {".glb": 0, ".gltf": 1, ".obj": 2}
+    best = {}
+    for root, _, files in os.walk(dest):
+        for f in files:
+            ext = os.path.splitext(f)[1].lower()
+            if ext not in rank:
+                continue
+            key = re.sub(r"[^a-z0-9]", "", os.path.splitext(f)[0].lower())
+            p = os.path.join(root, f)
+            if key not in best or rank[ext] < rank[os.path.splitext(best[key])[1].lower()]:
+                best[key] = p
+    return sorted(best.values())
+
+
+def check(pid, log=print, progress=None, cancel=None):
+    """Try to load every model of a pack; the ones that can't be drawn are left out of the library.
+    Returns {"usable", "broken", "unsupported" (e.g. FBX-only), "total"}."""
+    dest = folder_of(pid)
+    paths = models_in(dest)
+    bad = lib3d.broken()
+    usable, failed = 0, []
+    for k, p in enumerate(paths):
+        if cancel and cancel():
+            break
+        rel = os.path.relpath(p, lib3d.FOLDER).replace("\\", "/")
+        try:
+            v, f, c = lib3d.load(p)
+            if len(f) == 0:
+                raise ValueError("empty")
+            usable += 1
+            bad.discard(rel)
+        except Exception:
+            failed.append(rel)
+            bad.add(rel)
+        if progress:
+            progress((k + 1) / max(1, len(paths)))
+    try:
+        with open(os.path.join(dest, PACK_INFO), encoding="utf-8") as fh:
+            fbx = int(json.load(fh).get("fbx", 0))
+    except Exception:
+        fbx = 0
+    with open(lib3d.BROKEN, "w", encoding="utf-8") as fh:
+        json.dump(sorted(bad), fh)
+    lib3d.build_index(lambda m: None)
+    rep = {"usable": usable, "broken": len(failed), "unsupported": fbx, "total": len(paths)}
+    info_p = os.path.join(dest, PACK_INFO)
+    try:
+        with open(info_p, encoding="utf-8") as fh:
+            info = json.load(fh)
+        info["check"] = rep
+        with open(info_p, "w", encoding="utf-8") as fh:
+            json.dump(info, fh, indent=1)
+    except Exception:
+        pass
+    log(f"  {usable} model(s) ready to use" + (f", {len(failed)} couldn't be read" if failed else "") +
+        (" (this pack only has FBX models, which the app can't read — get its glTF/OBJ version)"
+         if not paths and fbx else ""))
+    return rep
+
+
+def installed():
+    """{pack id: info} for every installed pack (catalog ones and your own zips)."""
+    root = os.path.join(lib3d.FOLDER, "packs")
+    out = {}
+    if os.path.isdir(root):
+        for d in sorted(os.listdir(root)):
+            p = os.path.join(root, d, PACK_INFO)
+            if os.path.isfile(p):
+                try:
+                    with open(p, encoding="utf-8") as f:
+                        out[d] = json.load(f)
+                except Exception:
+                    out[d] = {"id": d, "name": d}
+    return out
+
+
+def remove(pid):
+    dest = folder_of(pid)
+    if os.path.isdir(dest) and os.path.realpath(dest).startswith(os.path.realpath(lib3d.FOLDER) + os.sep):
+        shutil.rmtree(dest)
+    lib3d.build_index(lambda m: None)
