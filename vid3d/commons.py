@@ -78,7 +78,9 @@ def caption_from(meta, file_title=""):
 
 
 SHORT_SOURCE = [("Wikimedia Commons", "Wikimedia"), ("NASA Image Library", "NASA"),
-                ("Smithsonian Open Access", "Smithsonian"), ("The Met Open Access", "The Met")]
+                ("Smithsonian Open Access", "Smithsonian"), ("The Met Open Access", "The Met"),
+                ("Library of Congress", "LOC"), ("Art Institute of Chicago", "Art Institute of Chicago"),
+                ("Cleveland Museum of Art", "Cleveland Museum of Art")]
 
 
 def short_credit(credit):

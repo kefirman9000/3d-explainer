@@ -10,20 +10,30 @@ and checked later (picture_licenses.txt, the description and the photo's corner 
 - Pictures of people can be turned off (Look tab); pictures of children are never used.
 - Smithsonian Open Access: CC0 media only (needs a free api.data.gov key). Smithsonian logos are excluded.
 - The Met Open Access: public-domain artworks (CC0).
+- Pexels and Pixabay (free keys): everyday stock photos under their own licenses (free for commercial use, videos
+  included, no credit required; credited anyway). Logos, trademarks and children are skipped as everywhere.
+- Library of Congress: only items marked 'No known restrictions on publication'.
+- Art Institute of Chicago and Cleveland Museum of Art: public-domain / CC0 artworks.
+- NASA only for space topics; the museums and the Library of Congress only for history and art (fits()).
 
 Every hit is {"title", "url", "urls", "page", "credit", "license", "caption", "source"}.
 """
+import json
 import re
 
 import requests
 
 from .sources import UA
 
-ORDER = ["nasa", "openverse", "smithsonian", "met"]
+ORDER = ["openverse", "pexels", "pixabay", "nasa", "loc", "smithsonian", "met", "artic", "cleveland"]
 NAMES = {"nasa": "NASA Image Library", "openverse": "Openverse", "smithsonian": "Smithsonian Open Access",
-         "met": "The Met Open Access", "commons": "Wikimedia Commons"}
-ENABLED = {"nasa": True, "openverse": True, "smithsonian": True, "met": True}  # set from the settings
+         "met": "The Met Open Access", "commons": "Wikimedia Commons", "pexels": "Pexels", "pixabay": "Pixabay",
+         "loc": "Library of Congress", "artic": "Art Institute of Chicago", "cleveland": "Cleveland Museum of Art"}
+ENABLED = {k: True for k in ORDER}  # set from the settings
 SI_KEY = ""          # api.data.gov key for the Smithsonian (free)
+PEXELS_KEY = ""      # free key from pexels.com/api
+PIXABAY_KEY = ""     # free key from pixabay.com/api/docs
+KEYED = {"smithsonian": "SI_KEY", "pexels": "PEXELS_KEY", "pixabay": "PIXABAY_KEY"}
 ALLOW_SA = False     # mirrors commons.ALLOW_SA
 ALLOW_PEOPLE = True  # mirrors commons.ALLOW_PEOPLE
 
@@ -49,7 +59,16 @@ def risky(*texts, people=True):
 
 
 def enabled():
-    return [k for k in ORDER if ENABLED.get(k) and (k != "smithsonian" or SI_KEY.strip())]
+    return [k for k in ORDER if ENABLED.get(k) and (k not in KEYED or globals()[KEYED[k]].strip())]
+
+
+def configure(s):
+    """Take the source switches and keys from the settings."""
+    global SI_KEY, PEXELS_KEY, PIXABAY_KEY
+    ENABLED.update({k: bool(s.get("src_" + k, True)) for k in ORDER})
+    SI_KEY = str(s.get("si_api_key", "") or "")
+    PEXELS_KEY = str(s.get("pexels_key", "") or "")
+    PIXABAY_KEY = str(s.get("pixabay_key", "") or "")
 
 
 def signature():
@@ -203,7 +222,136 @@ def met(query, limit=12):
     return out
 
 
-SEARCH = {"nasa": nasa, "openverse": openverse, "smithsonian": smithsonian, "met": met}
+# ---------------------------------------------------------------- Pexels (free key)
+def pexels(query, limit=20):
+    """Pexels License: free for commercial use including videos, no credit required (credited anyway)."""
+    if not PEXELS_KEY.strip():
+        return []
+    r = requests.get("https://api.pexels.com/v1/search", timeout=12,
+                     headers=dict(UA, Authorization=PEXELS_KEY.strip()),
+                     params={"query": query, "per_page": limit, "orientation": "landscape"})
+    r.raise_for_status()
+    out = []
+    for h in r.json().get("photos") or []:
+        alt = h.get("alt") or ""
+        src = h.get("src") or {}
+        urls = [u for u in (src.get("large2x"), src.get("large"), src.get("original")) if u]
+        if not urls or risky(alt, h.get("url")):
+            continue
+        slug = re.sub(r"[-\d/]+$", "", (h.get("url") or "").rstrip("/").split("/")[-1]).replace("-", " ")
+        who = _name(h.get("photographer") or "Unknown photographer")
+        out.append({"title": f"pexels-{h.get('id')}", "url": urls[0], "urls": urls, "about": f"{alt} {slug}",
+                    "page": h.get("url") or "", "license": "Pexels License",
+                    "credit": f"{who}, Pexels License, via Pexels", "caption": _short(alt), "source": "pexels"})
+    return out
+
+
+# ---------------------------------------------------------------- Pixabay (free key)
+def pixabay(query, limit=20):
+    """Pixabay Content License: free for commercial use including videos, no credit required."""
+    if not PIXABAY_KEY.strip():
+        return []
+    r = requests.get("https://pixabay.com/api/", headers=UA, timeout=12, params={
+        "key": PIXABAY_KEY.strip(), "q": query[:100], "image_type": "photo", "safesearch": "true",
+        "per_page": max(3, min(limit, 200)), "orientation": "horizontal"})
+    r.raise_for_status()
+    out = []
+    for h in r.json().get("hits") or []:
+        tags = h.get("tags") or ""
+        urls = [u for u in (h.get("largeImageURL"), h.get("webformatURL")) if u]
+        if not urls or risky(tags):
+            continue
+        who = _name(h.get("user") or "Unknown author")
+        out.append({"title": f"pixabay-{h.get('id')}", "url": urls[0], "urls": urls, "about": tags.replace(",", " "),
+                    "page": h.get("pageURL") or "", "license": "Pixabay Content License",
+                    "credit": f"{who}, Pixabay Content License, via Pixabay", "caption": _short(tags.split(",")[0]),
+                    "source": "pixabay"})
+    return out
+
+
+# ---------------------------------------------------------------- Library of Congress
+def loc(query, limit=20):
+    """Photos and prints the Library of Congress marks 'No known restrictions on publication' (mostly public
+    domain history). Anything else is skipped."""
+    r = requests.get("https://www.loc.gov/photos/", headers=UA, timeout=15,
+                     params={"q": query, "fo": "json", "c": limit})
+    r.raise_for_status()
+    out = []
+    for h in r.json().get("results") or []:
+        blob = json.dumps(h).lower()
+        if "no known restrictions" not in blob:
+            continue
+        imgs = [u.split("#")[0] for u in (h.get("image_url") or []) if isinstance(u, str)]
+        imgs = ["https:" + u if u.startswith("//") else u for u in imgs]
+        if not imgs:
+            continue
+        title = h.get("title") or ""
+        if risky(title, " ".join(h.get("subject") or []) if isinstance(h.get("subject"), list) else ""):
+            continue
+        page = h.get("url") or h.get("id") or ""
+        page = "https:" + page if page.startswith("//") else page
+        subj = " ".join(h.get("subject") or []) if isinstance(h.get("subject"), list) else ""
+        out.append({"title": f"loc-{page.rstrip('/').split('/')[-1]}", "url": imgs[-1], "urls": imgs[::-1][:3],
+                    "about": f"{title} {subj}", "page": page, "license": "No known restrictions (public domain)",
+                    "credit": "Library of Congress, no known restrictions, via Library of Congress",
+                    "caption": _short(title), "source": "loc"})
+    return out
+
+
+# ---------------------------------------------------------------- Art Institute of Chicago
+def artic(query, limit=15):
+    """Public-domain artworks (CC0) from the Art Institute of Chicago."""
+    r = requests.get("https://api.artic.edu/api/v1/artworks/search", headers=UA, timeout=12, params={
+        "q": query, "limit": limit, "query[term][is_public_domain]": "true",
+        "fields": "id,title,image_id,artist_title,date_display,is_public_domain,term_titles,classification_title"})
+    r.raise_for_status()
+    out = []
+    for h in r.json().get("data") or []:
+        if not h.get("is_public_domain") or not h.get("image_id"):
+            continue
+        title = h.get("title") or ""
+        if risky(title, people=False):
+            continue
+        iid = h["image_id"]
+        urls = [f"https://www.artic.edu/iiif/2/{iid}/full/1686,/0/default.jpg",
+                f"https://www.artic.edu/iiif/2/{iid}/full/843,/0/default.jpg"]
+        who = _name(h.get("artist_title") or "Art Institute of Chicago")
+        cap = _short(title) + (f" ({h['date_display']})" if h.get("date_display") and len(title) < 50 else "")
+        out.append({"title": f"artic-{h.get('id')}", "url": urls[0], "urls": urls,
+                    "about": f"{title} {h.get('classification_title') or ''} {' '.join(h.get('term_titles') or [])}",
+                    "page": f"https://www.artic.edu/artworks/{h.get('id')}", "license": "Public domain (CC0)",
+                    "credit": f"{who}, public domain, via Art Institute of Chicago", "caption": cap,
+                    "source": "artic"})
+    return out
+
+
+# ---------------------------------------------------------------- Cleveland Museum of Art
+def cleveland(query, limit=15):
+    """CC0 artworks and photographs from the Cleveland Museum of Art Open Access."""
+    r = requests.get("https://openaccess-api.clevelandart.org/api/artworks/", headers=UA, timeout=12, params={
+        "q": query, "cc0": 1, "has_image": 1, "limit": limit})
+    r.raise_for_status()
+    out = []
+    for h in r.json().get("data") or []:
+        if (h.get("share_license_status") or "").upper() != "CC0":
+            continue
+        web = ((h.get("images") or {}).get("web") or {}).get("url")
+        if not web:
+            continue
+        title = h.get("title") or ""
+        if risky(title, people=False):
+            continue
+        who = _name(((h.get("creators") or [{}])[0] or {}).get("description") or "Cleveland Museum of Art")
+        out.append({"title": f"cma-{h.get('id')}", "url": web, "urls": [web],
+                    "about": f"{title} {h.get('type') or ''} {h.get('technique') or ''} {h.get('culture') or ''}",
+                    "page": h.get("url") or "", "license": "CC0",
+                    "credit": f"{who}, CC0, via Cleveland Museum of Art", "caption": _short(title),
+                    "source": "cleveland"})
+    return out
+
+
+SEARCH = {"nasa": nasa, "openverse": openverse, "smithsonian": smithsonian, "met": met, "pexels": pexels,
+          "pixabay": pixabay, "loc": loc, "artic": artic, "cleveland": cleveland}
 
 
 # what each specialist source is good for: asked only when the slide or the video is about that
@@ -214,7 +362,7 @@ nebula universe cosmos aurora earth""".split())
 ART = set("""art arts painting paintings painter museum ancient medieval century centuries renaissance sculpture
 statue artist artists history historical empire emperor king queen pharaoh roman rome greek greece egypt egyptian
 dynasty samurai armor armour knight knights castle manuscript antique antiquity bronze pottery temple mythology""".split())
-FITS = {"nasa": SPACE, "met": ART}
+FITS = {"nasa": SPACE, "met": ART, "artic": ART, "cleveland": ART, "loc": ART}
 
 
 def fits(source, query, topic=""):

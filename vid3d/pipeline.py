@@ -45,6 +45,8 @@ DEFAULTS = {
     "review_pictures": True,   # show every real picture before rendering: keep / swap / pick another / remove
     "photo_captions": True,    # a short caption saying what each picture shows
     "src_nasa": True, "src_openverse": True, "src_smithsonian": True, "src_met": True, "si_api_key": "",
+    "src_pexels": True, "src_pixabay": True, "src_loc": True, "src_artic": True, "src_cleveland": True,
+    "pexels_key": "", "pixabay_key": "",   # free keys: pexels.com/api, pixabay.com/api/docs
     "models_online": False,    # search poly.pizza for objects the kit and your models3d folder don't have
     "polypizza_key": "", "models_allow_ccby": False,
     "comfy_mode": "off",      # off | flagged (slides marked needs_real_image) | all
@@ -883,14 +885,13 @@ def photo_layout(spec, ph, s, k=0):
 
 
 def add_pictures(project, slides, s, out_dir, credits, log=print, check=None):
-    """Real pictures from Wikimedia Commons, NASA, Openverse, the Smithsonian and the Met — only ones that are free
+    """Real pictures from Wikimedia Commons and the extra sources (imagesources.py) — only ones that are free
     for monetized videos. The writer's photo searches first, then the Wikipedia article's pictures, then (lots)
     plain slides. Never two pictures in a row (except the writer's own picks)."""
     from . import commons, imagesources
     commons.ALLOW_SA = imagesources.ALLOW_SA = bool(s.get("photo_allow_sa", False))
     commons.ALLOW_PEOPLE = imagesources.ALLOW_PEOPLE = bool(s.get("photo_people", True))
-    imagesources.ENABLED.update({k: bool(s.get("src_" + k, True)) for k in imagesources.ENABLED})
-    imagesources.SI_KEY = s.get("si_api_key", "")
+    imagesources.configure(s)
     folder = os.path.join(out_dir, "photos")
     topic = project.get("topic") or project.get("title", "")
     log("Finding real pictures (free for monetized videos)…")
@@ -997,8 +998,7 @@ def picture_choices(query, s, out_dir, item=None, cancel=None, progress=None, li
     from . import commons, imagesources
     commons.ALLOW_SA = imagesources.ALLOW_SA = bool(s.get("photo_allow_sa", False))
     commons.ALLOW_PEOPLE = imagesources.ALLOW_PEOPLE = bool(s.get("photo_people", True))
-    imagesources.ENABLED.update({k: bool(s.get("src_" + k, True)) for k in imagesources.ENABLED})
-    imagesources.SI_KEY = s.get("si_api_key", "")
+    imagesources.configure(s)
     topic = (item or {}).get("topic", "")
     found = commons.choices(query, os.path.join(out_dir, "photos", "choices"), topic, n=n, log=lambda m: None,
                             skip=(item or {}).get("tried") or (), cancel=cancel, progress=progress, limit_s=limit_s)

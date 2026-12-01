@@ -168,12 +168,13 @@ class App(tk.Tk):
             return self.v[key]
         for key in ("ollama_url", "ollama_model", "audience", "tone", "language", "resolution", "quality", "theme",
                     "encoder", "renderer", "transitions", "watermark", "comfy_mode", "comfy_url", "comfy_workflow",
-                    "studiolab_path", "si_api_key", "polypizza_key", "comfy_dir"):
+                    "studiolab_path", "si_api_key", "polypizza_key", "comfy_dir", "pexels_key", "pixabay_key"):
             var(key)
         for key in ("fps", "workers", "shorts_count", "short_seconds"):
             self.v[key] = sv(value=str(s.get(key, "")))
         for key in ("burn_subtitles", "make_thumbnail", "make_shorts", "camera_cuts", "wiki_images",
                     "credits_on_screen", "photo_people", "photo_allow_sa", "src_nasa", "src_openverse", "src_met",
+                    "src_pexels", "src_pixabay", "src_loc", "src_artic", "src_cleveland",
                     "src_smithsonian", "models_online", "models_allow_ccby", "review_pictures", "photo_captions", "smart_reading", "smart_pacing",
                     "emphasis", "check_updates_on_start", "duck_music", "depth_of_field", "variety", "motion_blur",
                     "review_scenes", "talk_sync", "mood_lighting", "kinetic_3d"):
@@ -802,18 +803,28 @@ class App(tk.Tk):
         ttk.Label(pc, text="Searched: Wikimedia Commons, then").grid(row=8, column=0, sticky="w")
         src = ttk.Frame(pc)
         src.grid(row=8, column=1, sticky="w", padx=6)
-        for key, text in (("src_nasa", "NASA"), ("src_openverse", "Openverse"), ("src_smithsonian", "Smithsonian"),
-                          ("src_met", "The Met")):
-            ttk.Checkbutton(src, text=text, variable=self.v[key]).pack(side="left", padx=(0, 10))
-        kr = ttk.Frame(pc)
-        kr.grid(row=9, column=1, sticky="w", padx=6)
-        ttk.Entry(kr, textvariable=self.v["si_api_key"], width=26, show="•").pack(side="left")
-        ttk.Button(kr, text="Free Smithsonian key", style="Small.TButton",
-                   command=lambda: webbrowser.open("https://api.data.gov/signup/")).pack(side="left", padx=6)
-        ttk.Label(pc, text="Smithsonian key").grid(row=9, column=0, sticky="w")
-        ttk.Label(pc, text="Every picture is free for monetized videos (public domain, CC0, CC BY); NASA logos, "
-                           "trademarks and children are skipped; each render saves picture_licenses.txt.",
-                  foreground=theme.MUTED, wraplength=self._px(520), justify="left").grid(row=10, column=0,
+        for n, (key, text) in enumerate((("src_openverse", "Openverse"), ("src_pexels", "Pexels"),
+                                         ("src_pixabay", "Pixabay"), ("src_nasa", "NASA"),
+                                         ("src_loc", "Library of Congress"), ("src_smithsonian", "Smithsonian"),
+                                         ("src_met", "The Met"), ("src_artic", "Art Inst. Chicago"),
+                                         ("src_cleveland", "Cleveland Museum"))):
+            ttk.Checkbutton(src, text=text, variable=self.v[key]).grid(row=n // 5, column=n % 5, sticky="w",
+                                                                         padx=(0, 10))
+        for r, (key, label, url) in enumerate((
+                ("pexels_key", "Pexels key", "https://www.pexels.com/api/"),
+                ("pixabay_key", "Pixabay key", "https://pixabay.com/api/docs/"),
+                ("si_api_key", "Smithsonian key", "https://api.data.gov/signup/")), start=9):
+            kr = ttk.Frame(pc)
+            kr.grid(row=r, column=1, sticky="w", padx=6)
+            ttk.Entry(kr, textvariable=self.v[key], width=26, show="•").pack(side="left")
+            ttk.Button(kr, text="Get a free key", style="Small.TButton",
+                       command=lambda u=url: webbrowser.open(u)).pack(side="left", padx=6)
+            ttk.Label(pc, text=label).grid(row=r, column=0, sticky="w")
+        ttk.Label(pc, text="Every picture is free for monetized videos (public domain, CC0, CC BY, Pexels and "
+                           "Pixabay licenses). NASA is used only for space topics, the museums and the Library of "
+                           "Congress only for history and art. Logos, trademarks and children are skipped; each "
+                           "render saves picture_licenses.txt.",
+                  foreground=theme.MUTED, wraplength=self._px(520), justify="left").grid(row=12, column=0,
                                                                                        columnspan=2, sticky="w")
 
         md = ttk.LabelFrame(b, text="3D models (free CC0)")
@@ -1812,7 +1823,7 @@ class App(tk.Tk):
         ent = ttk.Entry(sr, textvariable=q, width=50)
         ent.pack(side="left", padx=6)
         status = tk.StringVar(value="")
-        ttk.Label(top, text="Wikimedia Commons, NASA, Openverse, the Smithsonian and the Met. Every picture here is "
+        ttk.Label(top, text="Wikimedia Commons, Openverse, Pexels, Pixabay, NASA, the Library of Congress and museums. Every picture here is "
                             "free for monetized videos. Best matches first.", foreground=theme.MUTED).pack(
             anchor="w", pady=(4, 0))
         outer = ttk.Frame(win)
