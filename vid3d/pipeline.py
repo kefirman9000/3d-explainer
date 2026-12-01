@@ -36,7 +36,8 @@ DEFAULTS = {
     "review_scenes": False,   # approve every scene before the video is made (redo as often as you like)
     "extra_languages": [],    # also make the video in these languages (translated, re-voiced)
     "picture_fit": "fit",     # fit: whole picture on soft blurred edges | black: whole picture on black | fill: cropped
-    "scene_style": "3d",      # 3d | mixed (2D on a screen where it explains better) | 2d (stick figures)
+    "scene_style": "3d",      # 3d | mixed (2D on a screen where it explains better) | 2d (stick figures) | photos
+    "photo_secs": 6,          # Photos only: about how long each photo stays before the next one
     "flat_theme": "Paper",    # the 2D look (Stick Explainer's themes); screens in Mixed use Whiteboard
     "variety": True,          # no two scenes in a row look alike: new camera moves, or a real picture instead
     "pictures": "some",       # off | some (the writer's picks + the Wikipedia article's) | lots (plain slides too)
@@ -301,15 +302,13 @@ def render_segment(job):
     return out
 
 
-def _kenburns(p, job, n, W, H, fps, words):
-    """A still picture (from ComfyUI) with a slow push-in, the caption and fades."""
-    from . import overlay
-    src = Image.open(job["image"]).convert("RGB")
+def _kb_prep(path, job, W, H, phase=0):
+    """f(k) -> the picture at progress k (0..1, a little past 1 is fine): a slow push-in, fitted (blurred or
+    black edges) or filling the frame. `phase` alternates the drift so photos in a row don't all move alike."""
+    from PIL import ImageFilter
+    src = Image.open(path).convert("RGB")
     sw, sh = src.size
-    slide = job["slide"]
     if job.get("fit"):
-        # the whole picture, fitted inside the frame (nothing cut off), on a soft blurred copy of itself
-        from PIL import ImageFilter
         cover = max(W / sw, H / sh)
         bg = src.resize((max(1, int(sw * cover / 10)), max(1, int(sh * cover / 10))), Image.BILINEAR)
         bg = bg.filter(ImageFilter.GaussianBlur(4)).resize((int(sw * cover) + 2, int(sh * cover) + 2),
@@ -323,11 +322,9 @@ def _kenburns(p, job, n, W, H, fps, words):
         fit = min(W * margin / sw, H * margin / sh)
         big = src.resize((max(1, int(sw * fit * 1.06)), max(1, int(sh * fit * 1.06))), Image.LANCZOS)
         shadow = Image.new("L", (W, H), 0)
-    for i in range(n):
-        t = i / fps
-        k = i / max(1, n - 1)
-        if job.get("fit"):
-            z = (1.0 + 0.05 * k) / 1.06          # a gentle push-in that never crops the picture
+
+        def f(k):
+            z = (1.0 + 0.05 * min(k, 1.15)) / 1.06 if phase % 2 == 0 else (1.05 - 0.05 * min(k, 1.0)) / 1.06
             fw, fh = max(1, int(big.width * z)), max(1, int(big.height * z))
             fg = big.resize((fw, fh), Image.BILINEAR)
             x, y = (W - fw) // 2, (H - fh) // 2
@@ -338,27 +335,63 @@ def _kenburns(p, job, n, W, H, fps, words):
                 d.rectangle([x + 6, y + 10, x + fw + 6, y + fh + 10], fill=150)
                 img.paste((0, 0, 0), (0, 0, W, H), shadow.filter(ImageFilter.GaussianBlur(14)))
             img.paste(fg, (x, y))
-        else:
-            scale = max(W / sw, H / sh) * 1.15
-            if i == 0:
-                big = src.resize((int(sw * scale), int(sh * scale)), Image.LANCZOS)
-            bw, bh = big.size
-            z = 1.0 + 0.12 * k
-            cw = W * 1.0 / z * (bw / (W * 1.15)) if bw / W < bh / H else bw / 1.15 / z
-            ch = cw * H / W
-            if ch > bh:
-                ch = bh / z
-                cw = ch * W / H
-            x0 = (bw - cw) / 2 + (bw - cw) * 0.2 * (k - 0.5)
-            y0 = (bh - ch) / 2
-            img = big.crop((int(x0), int(y0), int(x0 + cw), int(y0 + ch))).resize((W, H), Image.BILINEAR)
+            return img
+        return f
+    scale = max(W / sw, H / sh) * 1.15
+    big = src.resize((int(sw * scale), int(sh * scale)), Image.LANCZOS)
+    bw, bh = big.size
+    side = 1 if phase % 2 == 0 else -1
+
+    def f(k):
+        k = min(k, 1.15)
+        z = 1.0 + 0.12 * k
+        cw = W * 1.0 / z * (bw / (W * 1.15)) if bw / W < bh / H else bw / 1.15 / z
+        ch = cw * H / W
+        if ch > bh:
+            ch = bh / z
+            cw = ch * W / H
+        x0 = (bw - cw) / 2 + (bw - cw) * 0.2 * (k - 0.5) * side
+        y0 = (bh - ch) / 2
+        x0 = max(0.0, min(bw - cw, x0))
+        return big.crop((int(x0), int(y0), int(x0 + cw), int(y0 + ch))).resize((W, H), Image.BILINEAR)
+    return f
+
+
+def _kenburns(p, job, n, W, H, fps, words):
+    """Still picture(s) with a slow push-in, the caption and fades. With "image_seq" (Photos only) the slide's
+    photos follow each other, each up for an equal share of the slide, with a short crossfade between them."""
+    from . import overlay
+    slide = job["slide"]
+    seq = job.get("image_seq") or [{"path": job["image"], "credit": job.get("credit", ""),
+                                    "caption": job.get("pic_caption", "")}]
+    m = len(seq)
+    bounds = [round(n * j / m) for j in range(m + 1)]
+    xf = min(int(0.5 * fps), max(1, (n // m) // 4)) if m > 1 else 0
+    cache = {}
+
+    def fn(j):
+        if j not in cache:
+            for old in [x for x in cache if x < j - 1]:
+                cache.pop(old)
+            cache[j] = _kb_prep(seq[j]["path"], job, W, H, j)
+        return cache[j]
+    for i in range(n):
+        t = i / fps
+        j = max(0, min(m - 1, next((x for x in range(m) if bounds[x] <= i < bounds[x + 1]), m - 1)))
+        a, b = bounds[j], bounds[j + 1]
+        k = (i - a) / max(1, b - a - 1)
+        img = fn(j)(k)
+        if j > 0 and i - a < xf:   # crossfade from the photo before (still drifting on a little)
+            pa, pb = bounds[j - 1], bounds[j]
+            prev = fn(j - 1)((i - pa) / max(1, pb - pa - 1))
+            img = Image.blend(prev, img, (i - a + 1) / (xf + 1))
         img = overlay.draw_caption(img, slide.get("caption", ""), t, job["theme"], "", H > W)
         if words:
             img = overlay.draw_words(img, words, t)
-        if job.get("pic_caption"):
-            img = overlay.draw_pic_caption(img, job["pic_caption"], t)
-        if job.get("credit"):
-            img = overlay.draw_credit(img, job["credit"])
+        if seq[j].get("caption"):
+            img = overlay.draw_pic_caption(img, seq[j]["caption"], t - a / fps)
+        if seq[j].get("credit"):
+            img = overlay.draw_credit(img, seq[j]["credit"])
         if job.get("watermark"):
             img = overlay.draw_watermark(img, job["watermark"])
         fi, fo = job.get("fade_in", 0), job.get("fade_out", 0)
@@ -621,13 +654,18 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
     kin = moods.kinetic_slides(slides) if s.get("kinetic_3d", True) else set()
     if any(mplan):
         log("Mood: " + ", ".join(f"slide {i + 1} {' + '.join(v.values())}" for i, v in enumerate(mplan) if v))
-    if any(lk != "3d" for lk in looks):
+    if s.get("scene_style") == "photos":
+        log("Photos only: every slide is real photos (a plain 2D slide where none is found)")
+    elif any(lk != "3d" for lk in looks):
         n2 = sum(1 for lk in looks if lk != "3d")
         log(f"2D scenes: {n2} of {len(slides)} slide(s)" + (" (on a screen in the 3D world)" if "screen" in looks
                                                            else ""))
 
     # ---- real pictures (free for monetized videos)
     credits = []
+    photos_only = s.get("scene_style") == "photos"
+    if photos_only and s.get("pictures", "some") == "off":
+        s["pictures"] = "some"
     if s.get("pictures", "some") != "off":
         try:
             add_pictures(project, slides, s, out_dir, credits, log, check)
@@ -635,13 +673,23 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
             raise
         except Exception as e:
             log(f"  pictures skipped: {str(e)[:160]}")
+        if photos_only:
+            try:
+                photo_story(project, slides, durs, s, out_dir, log, check)
+            except Cancelled:
+                raise
+            except Exception as e:
+                log(f"  more photos skipped: {str(e)[:160]}")
         if review_pictures and s.get("review_pictures", True):
             from .commons import slide_busy, search_query
             topic_ = project.get("topic") or project.get("title", "")
             items = review_items(slides, topic_)
             free = [{"slide": i, "headline": sl.get("caption", ""), "narration": sl.get("narration", ""),
                      "query": search_query(sl, topic_) or sl.get("caption", ""), "topic": topic_, "tried": [],
-                     "new": True} for i, sl in enumerate(slides) if not slide_busy(sl)]
+                     "new": True, "multi": photos_only} for i, sl in enumerate(slides)
+                    if photos_only or not slide_busy(sl)]
+            for it in items:
+                it["multi"] = photos_only
             if items or free:
                 log(f"Waiting for you to check {len(items)} picture(s)…")
                 got = review_pictures(items, lambda it: swap_picture(it, s, out_dir),
@@ -688,7 +736,19 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
         fit_pic = False
         ph = sl.get("photo") or {}
         pic_caption = ""
-        if ph.get("_path") and os.path.isfile(ph["_path"]) and not image and s.get("pictures", "some") != "off":
+        seq = None
+        if photos_only and ph.get("_path") and os.path.isfile(ph["_path"]) and not image:
+            seq = [p_ for p_ in [ph] + list(sl.get("photos_more") or [])
+                   if p_.get("_path") and os.path.isfile(p_["_path"])]
+            image = seq[0]["_path"]
+            on_screen = s.get("credits_on_screen", True)
+            credit = short_credit(seq[0].get("_credit", "")) if on_screen else ""
+            fit_pic = s.get("picture_fit", "fit") if s.get("picture_fit", "fit") != "fill" else False
+            if s.get("photo_captions", True):
+                pic_caption = ph.get("_caption", "")
+            seq = [{"path": p_["_path"], "credit": short_credit(p_.get("_credit", "")) if on_screen else "",
+                    "caption": p_.get("_caption", "") if s.get("photo_captions", True) else ""} for p_ in seq]
+        elif ph.get("_path") and os.path.isfile(ph["_path"]) and not image and s.get("pictures", "some") != "off":
             spec, image, credit = photo_layout(spec, ph, s, n_photo)
             n_photo += 1
             fit_pic = s.get("picture_fit", "fit") if image and s.get("picture_fit", "fit") != "fill" else False
@@ -697,17 +757,18 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
         spec = scene_extras(sl, spec, s, voices[i], spans[i], mplan[i], i in kin)
         spec, flat = flat_spec(sl, spec, s, voices[i], image)
         key = _h(spec, sub, durs[i], W, H, fps, ss, theme, words, s.get("watermark"), image, credit, i == 0,
-                 i == len(slides) - 1, enc, renderer, tr_in, tr_out, flat, fit_pic, "v2")
+                 i == len(slides) - 1, enc, renderer, tr_in, tr_out, flat, fit_pic, seq, "v2")
         jobs.append({"spec": spec, "slide": sub, "dur": durs[i], "W": W, "H": H, "fps": fps, "ss": ss, "theme": theme,
                      "out": os.path.join(cache, f"seg_{key}.mp4"), "encoder": enc, "seed": i, "words": words,
                      "watermark": s.get("watermark", ""), "image": image, "credit": credit,
                      "renderer": renderer, "trans_in": tr_in, "trans_out": tr_out, "pic_caption": pic_caption,
-                     "motion_blur": spec["_mb"], "flat": flat, "fit": fit_pic,
+                     "motion_blur": spec["_mb"], "flat": flat, "fit": fit_pic, "image_seq": seq,
                      "fade_in": s["fade"] if i == 0 else 0, "fade_out": s["fade"] if i == len(slides) - 1 else 0})
     todo = [j for j in jobs if not (os.path.isfile(j["out"]) and os.path.getsize(j["out"]) > 1000)]
     workers = int(s.get("workers") or 0) or max(1, min(5 if renderer == "gpu" else (8 if enc == "nvenc" else 12),
                                                        (os.cpu_count() or 2) - 1))
-    log(f"Animating {len(todo)} of {len(jobs)} slides in 3D ({workers} at a time)…")
+    log(f"Animating {len(todo)} of {len(jobs)} slides" + ("" if photos_only else " in 3D")
+        + f" ({workers} at a time)…")
     done = [0]
     t1 = time.time()
 
@@ -864,10 +925,14 @@ def check_renderer(mode, log=print):
     return "cpu"
 
 
+def short_credit(c):
+    from .commons import short_credit as sc
+    return sc(c)
+
+
 def photo_layout(spec, ph, s, k=0):
     """(scene spec, full-screen image or None, on-screen credit) for a slide with a real picture."""
     style = s.get("picture_style", "mixed")
-    from .commons import short_credit
     credit = short_credit(ph.get("_credit", "")) if s.get("credits_on_screen", True) else ""
     kind = (spec or {}).get("type", "world")
     framed_ok = kind in ("world", "compare", "title") and len((spec or {}).get("objects") or []) <= 3
@@ -965,11 +1030,78 @@ def add_pictures(project, slides, s, out_dir, credits, log=print, check=None):
     return n
 
 
+def photos_needed(dur, secs):
+    """How many photos a slide of `dur` seconds gets when each should stay about `secs` seconds."""
+    secs = max(2.0, float(secs or 6))
+    return max(1, int(dur / secs + 0.35))
+
+
+def photo_story(project, slides, durs, s, out_dir, log=print, check=None):
+    """Photos only: every slide gets enough photos to change about every `photo_secs` seconds. The same photo
+    is never used twice in the video; when a search runs dry a slide just keeps each photo up longer."""
+    from . import commons, imagesources
+    commons.ALLOW_SA = imagesources.ALLOW_SA = bool(s.get("photo_allow_sa", False))
+    commons.ALLOW_PEOPLE = imagesources.ALLOW_PEOPLE = bool(s.get("photo_people", True))
+    imagesources.configure(s)
+    folder = os.path.join(out_dir, "photos", "story")
+    topic = project.get("topic") or project.get("title", "")
+    secs = float(s.get("photo_secs", 6) or 6)
+    used = set()
+    for sl in slides:
+        for p_ in [sl.get("photo") or {}] + list(sl.get("photos_more") or []):
+            if p_.get("_page"):
+                used.add(p_["_page"])
+            elif p_.get("_path"):
+                used.add(p_["_path"])
+    want_total = sum(photos_needed(d, secs) for d in durs)
+    log(f"Photos only: about {want_total} photo(s), each up for about {secs:g} s…")
+    got_total = 0
+    for i, sl in enumerate(slides):
+        have = [p_ for p_ in [sl.get("photo") or {}] + list(sl.get("photos_more") or [])
+                if p_.get("_path") and os.path.isfile(p_["_path"])]
+        need = photos_needed(durs[i] if i < len(durs) else secs, secs) - len(have)
+        if need > 0:
+            if check:
+                check()
+            queries = []
+            for q in ((sl.get("photo") or {}).get("query"), sl.get("photo_query"),
+                      commons.search_query(sl, topic), sl.get("caption")):
+                q = (q or "").strip()
+                if q and not re.match(r"(?i)^file:", q) and q not in queries:
+                    queries.append(q)
+            for q in queries:
+                if need <= 0:
+                    break
+                try:
+                    found = commons.choices(q, folder, "" if sl.get("photo_query_own") else topic, n=need + 2,
+                                            log=lambda m: None, skip=used, limit_s=40)
+                except Exception:
+                    found = []
+                for c in found:
+                    if need <= 0:
+                        break
+                    if c["page"] in used or c["path"] in used:
+                        continue
+                    used.update((c["page"], c["path"]))
+                    have.append({"query": q, "_path": c["path"], "_credit": c.get("credit", ""),
+                                 "_page": c.get("page", ""), "_caption": c.get("caption", "")})
+                    need -= 1
+        if have:
+            sl["photo"], sl["photos_more"] = have[0], have[1:]
+            got_total += len(have)
+        else:
+            sl.pop("photos_more", None)
+    log(f"  {got_total} photo(s) in the video" + ("" if got_total >= want_total else
+                                                 " (fewer found, so some stay up longer)"))
+    return got_total
+
+
 def picture_credits(slides):
     out = []
     for sl in slides:
-        ph = sl.get("photo") or {}
-        if ph.get("_path"):
+        for ph in [sl.get("photo") or {}] + list(sl.get("photos_more") or []):
+            if not ph.get("_path"):
+                continue
             line = f"{ph.get('query', '')}: {ph.get('_credit', '')} {ph.get('_page', '')}".strip()
             if line not in out:
                 out.append(line)
@@ -977,19 +1109,23 @@ def picture_credits(slides):
 
 
 def review_items(slides, topic=""):
-    """The real pictures, for the review window."""
+    """The real pictures, for the review window (Photos only: every photo of a slide, with its "part")."""
     from .commons import short_credit
     from .imagesources import source_of
     items = []
     for i, sl in enumerate(slides):
-        ph = sl.get("photo") or {}
-        if not ph.get("_path"):
-            continue
-        items.append({"slide": i, "headline": sl.get("caption", ""), "narration": sl.get("narration", ""),
-                      "path": ph["_path"], "credit": ph.get("_credit", ""), "short": short_credit(ph.get("_credit", "")),
-                      "source": source_of(ph.get("_credit", "")) or "Wikimedia Commons", "page": ph.get("_page", ""),
-                      "caption": ph.get("_caption", ""), "query": ph.get("query", "") or sl.get("photo_query", ""),
-                      "tried": [ph.get("_page", "")], "action": "keep", "topic": topic})
+        phs = [sl.get("photo") or {}] + list(sl.get("photos_more") or [])
+        n = sum(1 for ph in phs if ph.get("_path"))
+        for part, ph in enumerate(phs):
+            if not ph.get("_path"):
+                continue
+            items.append({"slide": i, "part": part, "parts": n, "headline": sl.get("caption", ""),
+                          "narration": sl.get("narration", ""), "path": ph["_path"],
+                          "credit": ph.get("_credit", ""), "short": short_credit(ph.get("_credit", "")),
+                          "source": source_of(ph.get("_credit", "")) or "Wikimedia Commons",
+                          "page": ph.get("_page", ""), "caption": ph.get("_caption", ""),
+                          "query": ph.get("query", "") or sl.get("photo_query", ""),
+                          "tried": [ph.get("_page", "")], "action": "keep", "topic": topic})
     return items
 
 
@@ -1024,19 +1160,35 @@ def swap_picture(item, s, out_dir):
 
 
 def apply_review(slides, items, s):
-    """Put the reviewed pictures back: kept/swapped/picked ones go on their slide, removed ones are taken off."""
+    """Put the reviewed pictures back: kept/swapped/picked ones go on their slide, removed ones are taken off.
+    Items with a "part" above 0 are a slide's extra photos (Photos only)."""
+    by = {}
     for it in items:
-        if not (0 <= it.get("slide", -1) < len(slides)):
-            continue
-        sl = slides[it["slide"]]
-        if it.get("action") == "remove":
+        if 0 <= it.get("slide", -1) < len(slides):
+            by.setdefault(it["slide"], []).append(it)
+    for i, its in by.items():
+        sl = slides[i]
+        its.sort(key=lambda it: it.get("part") or 0)
+        keep = []
+        for it in its:
+            if it.get("action") != "remove" and it.get("path"):
+                keep.append({"query": it.get("query", ""), "_path": it["path"], "_credit": it.get("credit", ""),
+                             "_page": it.get("page", ""),
+                             "_caption": it.get("caption", "") if s.get("photo_captions", True) else ""})
+        # parts not in the review (shouldn't happen) are left as they were
+        reviewed = {it.get("part") or 0 for it in its}
+        old = [sl.get("photo") or {}] + list(sl.get("photos_more") or [])
+        for part, ph in enumerate(old):
+            if part not in reviewed and ph.get("_path"):
+                keep.append(ph)
+        if keep:
+            sl["photo"] = keep[0]
+            if len(keep) > 1 or sl.get("photos_more"):
+                sl["photos_more"] = keep[1:]
+        else:
             sl.pop("photo", None)
+            sl.pop("photos_more", None)
             sl["photo_query"] = ""
-            continue
-        if it.get("path"):
-            sl["photo"] = {"query": it.get("query", ""), "_path": it["path"], "_credit": it.get("credit", ""),
-                           "_page": it.get("page", ""),
-                           "_caption": it.get("caption", "") if s.get("photo_captions", True) else ""}
 
 
 def picture_license_text(credits, s):

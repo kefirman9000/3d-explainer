@@ -13,7 +13,8 @@ POSE_FOR = {"walk": "walk", "run": "run", "walk_to": "walk", "point_at": "point"
             "shake": "scared", "jump": "jump"}
 DEFAULT_POSES = ["present", "explain", "point", "think"]
 PEOPLE = set(MD.PEOPLE_STYLE) | {"person", "people", "crowd", "man", "woman", "child"}
-STYLES = {"3d": "3D only", "mixed": "Mixed (3D, with 2D where it explains better)", "2d": "2D only (stick figures)"}
+STYLES = {"3d": "3D only", "mixed": "Mixed (3D, with 2D where it explains better)", "2d": "2D only (stick figures)",
+          "photos": "Photos only (real photos, no 3D)"}
 
 
 def _num(v, default=None):
@@ -195,7 +196,9 @@ def plan_styles(slides, mode="3d", share=3):
     out = []
     for sl in slides:
         own = str(sl.get("look") or "").lower()
-        if mode == "2d":
+        if mode == "photos":     # photos fill every slide; a slide no photo is found for is a plain 2D slide
+            out.append("flat")
+        elif mode == "2d":
             out.append("3d" if own == "3d" else "flat")
         elif own == "2d":
             out.append("screen")

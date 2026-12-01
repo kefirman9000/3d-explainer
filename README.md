@@ -16,8 +16,8 @@ The 3D is drawn by code on your PC: on your **graphics card** when it can, with 
 | **Approve the scenes:** keep, redo (as often as you like), go back, switch 2D/3D, edit | **4 Look:** headlines, music, real pictures, your 3D model library and the 3D kit |
 | ![Render tab](docs/screenshots/render.png) | ![Script tab](docs/screenshots/script.png) |
 | **5 Render:** resolution, renderer, camera cuts, depth of field, variety, motion blur, mood and more | **1 Script:** the AI writer, topic ideas and the script |
-| ![Free asset packs](docs/screenshots/asset_packs.png) | |
-| **📦 Free asset packs:** download CC0 model packs into your library, see how many models are ready | |
+| ![Free asset packs](docs/screenshots/asset_packs.png) | ![Pictures](docs/screenshots/pictures.png) |
+| **📦 Free asset packs:** download CC0 model packs into your library, see how many models are ready | **Pictures:** every slide with its photo, keep / no picture / next result, search right there, **＋ Add a photo** |
 
 What comes out:
 
@@ -42,7 +42,7 @@ It looks and works like Stick Explainer, in light or dark mode (🌙 in the top 
 
 - **Top bar:** New, Open, Save, Load sample, 🩺 Check my setup, 🌙 Dark / ☀ Light, 📝 Description, 🗂 Storyboard (every scene on one sheet; click one to edit it) and ⟳ Update.
 - **Status strip:** Ollama and ComfyUI (running or stopped, with Start/Stop and Free GPU buttons), whether 3D is drawn on your graphics card or the CPU, 🔇 Stop sound and ⏹ Stop current job.
-- **★ Easy:** type a topic, paste a link, an article or your own script, then pick what to make, how long, a voice, the language, pictures (tick **Approve pictures first** to keep, swap or remove each one before the video is made) and music (or **🎵 Use my own song**), and press **🎬 Make my video**. *More options* has the audience, tone, look and transitions.
+- **★ Easy:** type a topic, paste a link, an article or your own script, then pick what to make, how long, a voice, the language, pictures (tick **Approve pictures** to check every one before the video is made) and music (or **🎵 Use my own song**), and press **🎬 Make my video**. *More options* has the audience, tone, look and transitions.
 - **1 Script:** the Ollama model, topic ideas, and writing the script on its own.
 - **2 Scenes:** every slide with a big 3D preview. Edit the narration, headline, 3D scene and picture search, or ask the AI for a new scene.
 - **3 Voice:** every voice (filter by women, men, English US/UK, other languages, fun & characters, premium & cloned), reading style, speed, voice polish, a **signature voice** (blend two voices into your own), **voice cloning** (free, on your PC), premium voices (**Load voices** with your key) and pronunciations. The ★ Easy tab has the same list: pick *Best picks* or any filter there (Santa is in Best picks and Fun & characters).
@@ -91,6 +91,7 @@ It looks and works like Stick Explainer, in light or dark mode (🌙 in the top 
 - **2D scenes too (Scenes on the ★ Easy tab):**
   - **3D only** (the default).
   - **Mixed:** most slides stay 3D. Steps, pyramids, timelines, maps of several places, "1 in 4" and ideas the 3D kit can only show as icons appear in 2D **on a big screen inside the 3D world** (at most 1 slide in 3, never two in a row).
+  - **Photos only:** the whole video is real photos, full screen with a slow push-in, and no 3D. Pick how long **each photo** stays (3 to 20 seconds, 6 by default): a longer slide gets several photos that crossfade partway through, so the video never flicks through the same few pictures. No photo is used twice in a video; when a search runs dry, each photo just stays up longer, and a slide with no photo at all becomes a plain 2D slide. Every photo goes through the picture window if *Approve pictures* is on.
   - **2D only:** the whole video in Stick Explainer's style, with stick figures that talk and blink, icons, charts, diagrams and maps, using the same drawing code. Pick the **2D look** (Paper, Whiteboard, Chalkboard and more).
   - Set any slide to **2D** or **3D** yourself with *Look* in the Scenes tab. 👁 Preview shows it as it will look.
   - **⚡ Quick 2D draft:** the whole video in 2D at 720p in a fraction of the time, to check timing, voice and pictures before the full 3D render (saved as `…_draft`).
@@ -125,7 +126,8 @@ It looks and works like Stick Explainer, in light or dark mode (🌙 in the top 
 - **Icons for everything else:** anything the kit and your library don't have ("gavel", "vote", "justice", "password", "wifi"…) is shown as a 3D sign with a matching icon from the 2,000+ [Lucide](https://lucide.dev) icons (ISC license, free for monetized videos), the same set Stick Explainer uses.
 - **Real pictures**, from Wikimedia Commons, Openverse, **Pexels** and **Pixabay** (everyday photos: cities, people, work, gadgets, nature; each needs a free key), NASA, the **Library of Congress**, the Smithsonian, the Met, the **Art Institute of Chicago** and the **Cleveland Museum of Art**:
   - **Only free for monetized videos:** public domain, CC0 or CC BY (and CC BY-SA if you allow it), with logos and pictures of children skipped.
-  - **On topic:** every picture has to be about the video's subject. NASA is only searched for space topics and the Met only for art and history, and one shared everyday word ("platform", "crew") is never enough. If the automatic search misses, type your own words: *Real picture search* in the Scenes tab, or **🔎 Search my own words** when you approve the pictures. Your own words are searched exactly as typed.
+  - **On topic:** every picture has to be about the video's subject. NASA is only searched for space topics and the Met only for art and history, and one shared everyday word ("platform", "crew") is never enough. If the automatic search misses, type your own words: *Real picture search* in the Scenes tab, or the search box in the picture window. Your own words are searched exactly as typed.
+  - **The picture window** (*Approve pictures* on the ★ Easy tab, or *Find a picture* in the Scenes tab): every slide down the left with its photo and a badge (✓ keep, ★ new pick, ✕ no picture). Click one to see it big with what the slide says, the source and the license page. **✓ Keep**, **✕ No picture** or **⟳ Next result**, or type your own words in the search box: the results show right there, and one click puts a photo on the slide. **＋ Add a photo** jumps to the next slide without one and starts the search (in Photos only it adds another photo to a slide that has some). Keys: ↑ ↓ change slide, Enter keeps and moves on, Delete takes the photo out, Ctrl+F searches.
   - **Credits are written for you:** they go in the YouTube description, in `picture_licenses.txt`, and (optionally) in the picture's corner.
   - **Where they come from:**
     - the AI writer picks photo moments

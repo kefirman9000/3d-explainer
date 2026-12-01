@@ -192,6 +192,7 @@ class App(tk.Tk):
         self.pics = sv(value={"off": "Off", "some": "Some", "lots": "Lots"}.get(s.get("pictures"), "Some"))
         from vid3d.flat.convert import STYLES
         self.scene_style = sv(value=STYLES.get(s.get("scene_style", "3d"), STYLES["3d"]))
+        self.photo_secs = sv(value=f"{int(s.get('photo_secs', 6))} seconds")
         self.flat_theme = sv(value=s.get("flat_theme", "Paper"))
         self.pic_style = sv(value=PIC_STYLES.get(s.get("picture_style"), PIC_STYLES["mixed"]))
         self.pic_fit = sv(value=PIC_FITS.get(s.get("picture_fit"), PIC_FITS["fit"]))
@@ -419,6 +420,21 @@ class App(tk.Tk):
                                          values=list(STYLES.values())))
         row(cp, 2, "2D look", ttk.Combobox(cp, textvariable=self.flat_theme, state="readonly", width=24,
                                           values=THEMES_2D))
+        look_lbl, look_box = cp.grid_slaves(row=2, column=0)[0], cp.grid_slaves(row=2, column=1)[0]
+        row(cp, 2, "Each photo", ttk.Combobox(cp, textvariable=self.photo_secs, state="readonly", width=24,
+                                             values=[f"{n} seconds" for n in (3, 4, 5, 6, 8, 10, 12, 15, 20)]))
+        secs_lbl = [w for w in cp.grid_slaves(row=2, column=0) if w is not look_lbl][0]
+        secs_box = [w for w in cp.grid_slaves(row=2, column=1) if w is not look_box][0]
+
+
+        def style_changed(*a):
+            photos = self.scene_style.get() == STYLES["photos"]
+            for w in (look_lbl, look_box):
+                w.grid_remove() if photos else w.grid()
+            for w in (secs_lbl, secs_box):
+                w.grid() if photos else w.grid_remove()
+        self.scene_style.trace_add("write", style_changed)
+        style_changed()
         pr = ttk.Frame(cp, style="Card.TFrame", borderwidth=0)
         ttk.Combobox(pr, textvariable=self.pics, state="readonly", width=6, values=["Off", "Some", "Lots"]).pack(
             side="left")
@@ -1314,6 +1330,10 @@ class App(tk.Tk):
         s["pictures"] = self.pics.get().lower()
         from vid3d.flat.convert import STYLES
         s["scene_style"] = next((k for k, v in STYLES.items() if v == self.scene_style.get()), "3d")
+        try:
+            s["photo_secs"] = int(self.photo_secs.get().split()[0])
+        except (ValueError, IndexError):
+            s["photo_secs"] = 6
         s["flat_theme"] = self.flat_theme.get() or "Paper"
         s["picture_style"] = next((k for k, v in PIC_STYLES.items() if v == self.pic_style.get()), "mixed")
         s["picture_fit"] = next((k for k, v in PIC_FITS.items() if v == self.pic_fit.get()), "fit")
@@ -2099,288 +2119,496 @@ class App(tk.Tk):
         return picture_choices(q, self.collect(), out, item, cancel, progress)
 
     def find_picture(self):
-        """Scenes tab: search every source and pick a picture for this slide."""
+        """Scenes tab: the picture window, on this slide (every other slide is there too)."""
         i = self.sel
         if i is None or not self.project:
             return
         self.apply_slide(quiet=True)
-        sl = self.project["slides"][i]
-        item = {"slide": i, "headline": sl.get("caption", ""), "narration": sl.get("narration", ""),
-                "query": self.e_photo.get().strip() or sl.get("caption", ""),
-                "topic": self.project.get("topic") or self.project.get("title", ""), "tried": []}
+        from vid3d.pipeline import review_items
+        from vid3d.commons import slide_busy
+        slides = self.project["slides"]
+        topic = self.project.get("topic") or self.project.get("title", "")
+        items = review_items(slides, topic)
+        photos = self.collect().get("scene_style") == "photos"
+        free = [{"slide": k, "headline": sl.get("caption", ""), "narration": sl.get("narration", ""),
+                 "query": sl.get("photo_query") or sl.get("caption", ""), "topic": topic, "tried": []}
+                for k, sl in enumerate(slides) if photos or not slide_busy(sl) or k == i]
+        for x in items + free:
+            x["multi"] = photos
+        if self.e_photo.get().strip():
+            for f in free + items:
+                if f["slide"] == i:
+                    f["query"] = self.e_photo.get().strip()
 
-        def picked(c):
-            sl["photo"] = {"query": c.get("query", ""), "_path": c["path"], "_credit": c.get("credit", ""),
-                           "_page": c.get("page", ""), "_caption": c.get("caption", "")}
-            sl["photo_query"] = c.get("query", "")
+        def done(out):
+            if out is None:
+                return
+            from vid3d.pipeline import apply_review
+            apply_review(slides, out, self.collect())
+            for it in out:
+                if it.get("action") != "remove" and it.get("path") and not it.get("part"):
+                    slides[it["slide"]]["photo_query"] = it.get("query", "")
             self.show_slide()
             self.refresh_list()
             self.slide_list.selection_set(i)
-        self._picture_chooser(self, item, self._choices_here, picked)
 
-    def _picture_chooser(self, parent, item, choices, on_pick):
+        def swap(item):
+            from vid3d.pipeline import swap_picture, slugify
+            return swap_picture(item, self.collect(), os.path.join(OUTPUT, slugify(self.project.get("title",
+                                                                                                    "video"))))
+        self._picture_review(items, free, swap, self._choices_here, done, live=True, focus=i)
+
+    def _pictures_window(self, items, swap, box, ev, choices=None, free=None):
+        """Before a render: every real picture (and every slide that could have one) in one window."""
+        def done(result):
+            box["result"] = result
+            ev.set()
+        self._picture_review(items, free or [], swap, choices, done, live=False)
+
+    def _picture_review(self, items, free, swap, choices, on_done, live=False, focus=None):
+        """One window for the pictures: slides on the left (thumbnail + status), the selected slide on the right
+        with a big preview, what the slide says, the picture's source and license, Keep / No picture / Next
+        result, and a search box whose results show right there (click one to use it).
+        Keys: ↑ ↓ change slide · Enter keep + next · Delete no picture + next · Ctrl+F search.
+        on_done(list of items) or on_done(None) when cancelled."""
         from PIL import Image, ImageTk
-        win = tk.Toplevel(parent)
-        win.title(f"Pictures — slide {item['slide'] + 1}")
-        win.geometry(self._scaled(1120, 760))
-        top = ttk.Frame(win, padding=(14, 12, 14, 6))
-        top.pack(fill="x")
-        ttk.Label(top, text=f"Slide {item['slide'] + 1}: {item.get('headline', '')}", style="H.TLabel").pack(anchor="w")
-        ttk.Label(top, text=(item.get("narration") or "")[:260], foreground=theme.MUTED, wraplength=self._px(1080),
-                  justify="left").pack(anchor="w", pady=(2, 6))
-        sr = ttk.Frame(top)
-        sr.pack(fill="x")
-        ttk.Label(sr, text="Search for").pack(side="left")
-        q = tk.StringVar(value=item.get("query", ""))
-        ent = ttk.Entry(sr, textvariable=q, width=50)
-        ent.pack(side="left", padx=6)
-        status = tk.StringVar(value="")
-        ttk.Label(top, text="Wikimedia Commons, Openverse, Pexels, Pixabay, NASA, the Library of Congress and museums. Every picture here is "
-                            "free for monetized videos. Best matches first.", foreground=theme.MUTED).pack(
-            anchor="w", pady=(4, 0))
-        outer = ttk.Frame(win)
-        outer.pack(fill="both", expand=True, padx=14, pady=6)
-        cv = tk.Canvas(outer, highlightthickness=0, background=theme.SHEET_BG)
-        sb = ttk.Scrollbar(outer, orient="vertical", command=cv.yview)
-        cv.configure(yscrollcommand=sb.set)
-        cv.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-        grid = ttk.Frame(cv, padding=6)
-        cv.create_window(0, 0, window=grid, anchor="nw")
-        grid.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
-        keep, busy, stop = [], {"on": False}, {"open": True}
+        win = tk.Toplevel(self)
+        win.title("Pictures")
+        win.geometry(self._scaled(1320, 860))
+        win.minsize(self._px(1000), self._px(640))
+        # every slide that has a picture or could get one, in slide order
+        entries = [dict(it) for it in items]
+        have = {e["slide"] for e in entries}
+        entries += [dict(f, action="none") for f in free if f["slide"] not in have]
+        multi = any(e.get("multi") for e in entries)   # Photos only: a slide can have several photos
+        entries.sort(key=lambda e: (e["slide"], e.get("part") or 0))
+        for e in entries:
+            e.setdefault("action", "keep" if e.get("path") else "none")
+            e["_orig"] = e.get("path")
+        if not entries:
+            messagebox.showinfo("Pictures", "No slide in this video can take a picture (charts and diagrams fill "
+                                            "them).", parent=win)
+            win.destroy()
+            on_done([] if not live else None)
+            return
+        imgs = {}
+        sel = {"k": 0}
+        if focus is not None:
+            sel["k"] = next((k for k, e in enumerate(entries) if e["slide"] == focus), 0)
 
-        def show(found):
-            for w in grid.winfo_children():
-                w.destroy()
-            keep.clear()
-            if not found:
-                ttk.Label(grid, text="No free pictures found for those words. Try simpler or different words "
-                                     "(a place, an object, a name).").grid(row=0, column=0, sticky="w")
-                return
-            for k, c in enumerate(found):
-                r, col = divmod(k, 4)
-                fr = ttk.Frame(grid, padding=6)
-                fr.grid(row=r, column=col, sticky="nsew", padx=4, pady=4)
+        def photo(path, size, faded=False):
+            key = (path, size, faded)
+            if key not in imgs:
                 try:
-                    im = Image.open(c["path"]).convert("RGB")
-                    im.thumbnail((250, 160))
-                    ph = ImageTk.PhotoImage(im)
-                    keep.append(ph)
-                    ttk.Label(fr, image=ph).pack(anchor="w")
+                    im = Image.open(path).convert("RGB")
+                    im.thumbnail(size)
+                    if faded:
+                        im = Image.blend(im, Image.new("RGB", im.size, "#777777"), 0.7)
+                    imgs[key] = ImageTk.PhotoImage(im)
                 except Exception:
-                    ttk.Label(fr, text="(can't show)").pack(anchor="w")
-                if c.get("caption"):
-                    ttk.Label(fr, text=c["caption"][:70], wraplength=250).pack(anchor="w")
-                ttk.Label(fr, text=c.get("short", ""), foreground=theme.MUTED, wraplength=250).pack(anchor="w")
-                ttk.Label(fr, text=f"Source: {c.get('source', '')}", foreground=theme.MUTED).pack(anchor="w")
-                row = ttk.Frame(fr)
-                row.pack(anchor="w", pady=(4, 0))
-                ttk.Button(row, text="✓ Use this", style="Small.TButton",
-                           command=lambda c=c: (on_pick(c), win.destroy())).pack(side="left")
-                if c.get("page"):
-                    ttk.Button(row, text="License ↗", style="Small.TButton",
-                               command=lambda u=c["page"]: webbrowser.open(u)).pack(side="left", padx=4)
+                    imgs[key] = None
+            return imgs[key]
+
+        # ---------------- header
+        head = ttk.Frame(win, padding=(16, 12, 16, 6))
+        head.pack(fill="x")
+        ttk.Label(head, text="Pictures", style="H.TLabel").pack(side="left")
+        counts = tk.StringVar()
+        ttk.Label(head, textvariable=counts, foreground=theme.MUTED).pack(side="left", padx=12)
+        ttk.Label(head, text="All free for monetized videos  ·  ↑↓ slides · Enter keep · Delete no picture",
+                  foreground=theme.MUTED).pack(side="right")
+        body = ttk.Frame(win, padding=(16, 0, 16, 0))
+        body.pack(fill="both", expand=True)
+
+        # ---------------- left: the slides
+        left = ttk.Frame(body, width=self._px(330))
+        left.pack(side="left", fill="y")
+        left.pack_propagate(False)
+        ttk.Button(left, text="＋  Add a photo", style="Accent.TButton",
+                   command=lambda: add_photo()).pack(fill="x", padx=(0, 6), pady=(0, 2))
+        ttk.Label(left, text="Pick a slide, then search and click a photo to add it.", foreground=theme.MUTED,
+                  font=(theme.FAMILY, 9)).pack(anchor="w", pady=(0, 6))
+        lcv = tk.Canvas(left, highlightthickness=0, background=theme.SHEET_BG)
+        lsb = ttk.Scrollbar(left, orient="vertical", command=lcv.yview)
+        lcv.configure(yscrollcommand=lsb.set)
+        lsb.pack(side="right", fill="y")
+        lcv.pack(side="left", fill="both", expand=True)
+        lst = tk.Frame(lcv, background=theme.SHEET_BG)
+        lcv.create_window(0, 0, window=lst, anchor="nw")
+        lst.bind("<Configure>", lambda e: lcv.configure(scrollregion=lcv.bbox("all")))
+        rows = []
+
+        def status_of(e):
+            if e.get("_busy"):
+                return "⏳ looking…", theme.MUTED
+            if e["action"] == "remove" or (e["action"] == "none" and not e.get("path")):
+                return ("✕ no picture" if e.get("_orig") or e["action"] == "remove" else "no picture yet"), theme.OFF
+            if e.get("path") and e.get("path") != e.get("_orig"):
+                return "★ new pick", theme.ACCENT
+            return "✓ keep", theme.OK
+
+        def part_count(slide):
+            return sum(1 for x in entries if x["slide"] == slide)
+
+        def draw_row(k):
+            e = entries[k]
+            fr = rows[k]
+            for w in fr.winfo_children():
+                w.destroy()
+            on = k == sel["k"]
+            bg = theme.ACCENT_SOFT if on else theme.SURFACE
+            fr.configure(background=bg, highlightbackground=theme.ACCENT if on else theme.BORDER)
+            off = e["action"] == "remove" or not e.get("path")
+            im = photo(e["path"], (96, 60), off) if e.get("path") else None
+            box_ = tk.Frame(fr, background=theme.SHEET_BG, width=96, height=60)
+            box_.grid(row=0, column=0, rowspan=2, padx=(6, 8), pady=6)
+            box_.pack_propagate(False)
+            tk.Label(box_, image=im or "", text="" if im else "no picture", background=theme.SHEET_BG,
+                     foreground=theme.MUTED, font=(theme.FAMILY, 8)).pack(expand=True)
+            hl = e.get("headline") or ""
+            num = f"{e['slide'] + 1}" + (chr(ord("a") + (e.get("part") or 0)) if part_count(e["slide"]) > 1 else "")
+            tk.Label(fr, text=f"{num}. {hl[:27] + ('…' if len(hl) > 27 else '')}", background=bg,
+                     foreground=theme.TEXT, font=(theme.FAMILY, 10, "bold"), anchor="w").grid(row=0, column=1,
+                                                                                              sticky="sw")
+            st, col = status_of(e)
+            tk.Label(fr, text=st, background=bg, foreground=col, font=(theme.FAMILY, 9), anchor="w").grid(
+                row=1, column=1, sticky="nw")
+            for w in [fr, box_] + fr.winfo_children() + box_.winfo_children():
+                w.bind("<Button-1>", lambda ev, k=k: select(k))
+
+        for k in range(len(entries)):
+            fr = tk.Frame(lst, background=theme.SURFACE, highlightthickness=1, cursor="hand2")
+            fr.pack(fill="x", padx=(0, 6), pady=3)
+            fr.columnconfigure(1, weight=1)
+            rows.append(fr)
+
+        # ---------------- right: the selected slide
+        right = ttk.Frame(body, padding=(18, 0, 0, 0))
+        right.pack(side="left", fill="both", expand=True)
+        title = tk.StringVar()
+        ttk.Label(right, textvariable=title, style="H.TLabel").pack(anchor="w")
+        says = tk.StringVar()
+        ttk.Label(right, textvariable=says, foreground=theme.MUTED, wraplength=self._px(900),
+                  justify="left").pack(anchor="w", pady=(2, 8))
+        big = tk.Label(right, background=theme.SHEET_BG, foreground=theme.MUTED, font=(theme.FAMILY, 11),
+                       height=1)
+        big.pack(fill="x")
+        add_btn = ttk.Button(right, text="🔎  Find a photo to add to this slide", style="Accent.TButton",
+                             command=lambda: (ent.focus_set(), search()))
+        info = tk.StringVar()
+        il = ttk.Frame(right)
+        il.pack(fill="x", pady=(6, 0))
+        ttk.Label(il, textvariable=info, foreground=theme.MUTED, wraplength=self._px(760), justify="left").pack(
+            side="left")
+        lic_btn = ttk.Button(il, text="License page ↗", style="Small.TButton")
+        acts = ttk.Frame(right)
+        acts.pack(fill="x", pady=(10, 0))
+        b_keep = ttk.Button(acts, text="✓ Keep", style="Accent.TButton", command=lambda: act("keep"))
+        b_keep.pack(side="left")
+        b_none = ttk.Button(acts, text="✕ No picture", command=lambda: act("remove"))
+        b_none.pack(side="left", padx=8)
+        b_next = ttk.Button(acts, text="⟳ Next result", command=lambda: next_result())
+        b_next.pack(side="left")
+        ttk.Button(acts, text="▶", width=3, command=lambda: move(1)).pack(side="right")
+        ttk.Button(acts, text="◀", width=3, command=lambda: move(-1)).pack(side="right", padx=4)
+        note = tk.StringVar()
+        ttk.Label(right, textvariable=note, foreground=theme.OFF).pack(anchor="w", pady=(4, 0))
+
+        # search, with its results right here
+        sf = ttk.Frame(right)
+        sf.pack(fill="x", pady=(10, 4))
+        ttk.Label(sf, text="Search for a photo", font=(theme.FAMILY, 10, "bold")).pack(side="left")
+        q = tk.StringVar()
+        ent = ttk.Entry(sf, textvariable=q)
+        ent.pack(side="left", fill="x", expand=True, padx=8)
+        b_search = ttk.Button(sf, text="🔎 Search", command=lambda: search())
+        b_search.pack(side="left")
+        sstat = tk.StringVar()
+        ttk.Label(right, textvariable=sstat, foreground=theme.MUTED).pack(anchor="w")
+        rwrap = ttk.Frame(right)
+        rwrap.pack(fill="both", expand=True, pady=(4, 0))
+        rcv = tk.Canvas(rwrap, highlightthickness=0, background=theme.BG, height=1)
+        rsb = ttk.Scrollbar(rwrap, orient="vertical", command=rcv.yview)
+        rcv.configure(yscrollcommand=rsb.set)
+        rsb.pack(side="right", fill="y")
+        rcv.pack(side="left", fill="both", expand=True)
+        res = ttk.Frame(rcv)
+        rcv.create_window(0, 0, window=res, anchor="nw")
+        res.bind("<Configure>", lambda e: rcv.configure(scrollregion=rcv.bbox("all")))
+        for wdg in (rcv, res):
+            wdg.bind("<MouseWheel>", lambda e: rcv.yview_scroll(int(-e.delta / 120), "units"))
+            wdg.bind("<Button-4>", lambda e: rcv.yview_scroll(-2, "units"))
+            wdg.bind("<Button-5>", lambda e: rcv.yview_scroll(2, "units"))
+        busy = {"search": False}
+
+        def update_counts():
+            kept = sum(1 for e in entries if e["action"] != "remove" and e.get("path"))
+            new = sum(1 for e in entries if e.get("path") and e.get("path") != e.get("_orig")
+                      and e["action"] != "remove")
+            gone = sum(1 for e in entries if e.get("_orig") and (e["action"] == "remove" or not e.get("path")))
+            counts.set(f"{kept} picture(s) in the video" + (f" · {new} new" if new else "")
+                       + (f" · {gone} taken out" if gone else ""))
+            go_btn.configure(text=("✓ Done" if live else "🎬  Use these pictures") + f"  ({kept})")
+
+        def show_results(found):
+            for w in res.winfo_children():
+                w.destroy()
+            rcv.yview_moveto(0)
+            e = entries[sel["k"]]
+            if found is None:
+                return
+            if not found:
+                ttk.Label(res, text="Nothing free found for those words. Try simpler words: a name, a place, an "
+                                    "object.", foreground=theme.MUTED).grid(row=0, column=0, sticky="w")
+                return
+            for n, c in enumerate(found[:8]):
+                r, col = divmod(n, 4)
+                card = tk.Frame(res, background=theme.SURFACE, highlightthickness=1,
+                                highlightbackground=theme.ACCENT if c.get("path") == e.get("path") else theme.BORDER,
+                                cursor="hand2")
+                card.grid(row=r, column=col, padx=4, pady=4, sticky="n")
+                im = photo(c["path"], (200, 120))
+                pic = tk.Label(card, image=im, background=theme.SURFACE) if im else tk.Label(
+                    card, text="(can't show)", background=theme.SURFACE)
+                pic.pack(padx=4, pady=(4, 2))
+                tk.Label(card, text=(c.get("caption") or c.get("source") or "")[:34], background=theme.SURFACE,
+                         foreground=theme.TEXT, font=(theme.FAMILY, 9)).pack(anchor="w", padx=6)
+                tk.Label(card, text=c.get("source", ""), background=theme.SURFACE, foreground=theme.MUTED,
+                         font=(theme.FAMILY, 8)).pack(anchor="w", padx=6, pady=(0, 4))
+                for w in [card] + card.winfo_children():
+                    w.bind("<Button-1>", lambda ev, c=c: use(c))
+
+        def show():
+            k = sel["k"]
+            e = entries[k]
+            pc = part_count(e["slide"])
+            title.set(f"Slide {e['slide'] + 1} of the video" + (f" · photo {(e.get('part') or 0) + 1} of {pc}"
+                                                                 if pc > 1 else "") + f" · {e.get('headline') or ''}")
+            says.set("It says: “" + (e.get("narration") or "")[:240] + ("…”" if len(e.get("narration") or "") > 240
+                                                                        else "”"))
+            off = e["action"] == "remove" or not e.get("path")
+            im = photo(e["path"], (self._px(620), self._px(300)), off) if e.get("path") else None
+            if im:
+                big.configure(image=im, text="", height=0)
+            else:
+                big.configure(image="", text="No photo on this slide — it stays a 3D scene.\nType what it "
+                                              "should show below, or press the button.", height=7)
+            if not e.get("path") or e["action"] == "remove":
+                add_btn.pack(after=big, anchor="w", pady=(8, 0))
+            else:
+                add_btn.pack_forget()
+            if e.get("path"):
+                info.set(" · ".join(x for x in (e.get("caption"), e.get("short") or e.get("credit"),
+                                                 e.get("source")) if x))
+                if e.get("page"):
+                    lic_btn.configure(command=lambda u=e["page"]: webbrowser.open(u))
+                    lic_btn.pack(side="left", padx=8)
+                else:
+                    lic_btn.pack_forget()
+            else:
+                info.set("")
+                lic_btn.pack_forget()
+            b_keep.configure(state="normal" if e.get("path") and not e.get("_busy") else "disabled")
+            b_none.configure(state="normal" if not e.get("_busy") else "disabled")
+            b_next.configure(state="normal" if (e.get("query") or e.get("headline")) and not e.get("_busy")
+                             else "disabled")
+            note.set(e.get("_note", ""))
+            q.set(e.get("query") or e.get("headline") or "")
+            show_results(e.get("_results"))
+            sstat.set(e.get("_sstat", "" if e.get("_results") is None else ""))
+            update_counts()
+
+        def select(k):
+            old = sel["k"]
+            sel["k"] = max(0, min(len(entries) - 1, k))
+            draw_row(old)
+            draw_row(sel["k"])
+            show()
+            y = rows[sel["k"]].winfo_y()
+            h = lst.winfo_height() or 1
+            lcv.yview_moveto(max(0.0, (y - 120) / h))
+
+        def move(d):
+            select(sel["k"] + d)
+
+        def act(a, advance=True):
+            e = entries[sel["k"]]
+            if e.get("_busy"):
+                return
+            if a == "keep" and not e.get("path"):
+                return
+            e["action"] = a
+            e.pop("_note", None)
+            draw_row(sel["k"])
+            show()
+            if advance and sel["k"] < len(entries) - 1:
+                move(1)
+
+        def use(c, k=None):
+            k = sel["k"] if k is None else k
+            e = entries[k]
+            keep_keys = ("slide", "part", "multi", "headline", "narration", "topic", "_orig", "_results")
+            entries[k] = dict({x: e[x] for x in keep_keys if x in e}, **{x: v for x, v in c.items()
+                                                                  if x not in keep_keys + ("action",)
+                                                                  and not x.startswith("_")}, action="keep")
+            entries[k]["tried"] = list(set((e.get("tried") or []) + [c.get("page", "")]))
+            draw_row(k)
+            if sel["k"] == k:
+                show()
+
+        def add_photo():
+            """Jump to the next slide without a photo (from the one shown) and search for it."""
+            n = len(entries)
+            order = [(sel["k"] + d) % n for d in range(n)]
+            k = next((j for j in order if not entries[j].get("path") or entries[j]["action"] == "remove"), None)
+            if k is None and multi:
+                # every slide has a photo: add one more to the slide shown (it changes partway through)
+                cur = entries[sel["k"]]
+                last = max((j for j, x in enumerate(entries) if x["slide"] == cur["slide"]))
+                new = {x: cur.get(x) for x in ("slide", "headline", "narration", "topic", "query", "multi")}
+                new.update(part=max((x.get("part") or 0) for x in entries if x["slide"] == cur["slide"]) + 1,
+                           action="none", tried=[], _orig=None, _results=None)
+                entries.insert(last + 1, new)
+                fr_ = tk.Frame(lst, background=theme.SURFACE, highlightthickness=1, cursor="hand2")
+                fr_.columnconfigure(1, weight=1)
+                rows.insert(last + 1, fr_)
+                for w in lst.winfo_children():
+                    w.pack_forget()
+                for w in rows:
+                    w.pack(fill="x", padx=(0, 6), pady=3)
+                for j in range(len(entries)):
+                    draw_row(j)
+                k = last + 1
+            elif k is None:
+                messagebox.showinfo("Add a photo", "Every slide that can take a photo has one. Pick a slide and "
+                                                   "search to swap its photo.", parent=win)
+                return
+            select(k)
+            ent.focus_set()
+            ent.select_range(0, "end")
+            if entries[k].get("_results") is None:
+                search()
+
+        def next_result():
+            k = sel["k"]
+            e = entries[k]
+            if e.get("_busy") or swap is None:
+                return
+            e["_busy"] = True
+            e.pop("_note", None)
+            draw_row(k)
+            show()
+            src = dict(e, query=e.get("query") or e.get("headline") or "")
+
+            def work():
+                try:
+                    new = swap(src)
+                except Exception:
+                    new = None
+
+                def done():
+                    if not win.winfo_exists():
+                        return
+                    e.pop("_busy", None)
+                    if new:
+                        use(dict(new), k)
+                    else:
+                        e["_note"] = "No other free photo found for this search — try your own words below."
+                        draw_row(k)
+                        if sel["k"] == k:
+                            show()
+                self.q.put(("call", done))
+            threading.Thread(target=work, daemon=True).start()
 
         def search(*a):
-            if busy["on"] or not q.get().strip():
-                return
-            busy["on"] = True
-            status.set("Searching every source… (up to a minute)")
+            k = sel["k"]
+            e = entries[k]
             words = q.get().strip()
+            if busy["search"] or not words or choices is None:
+                return
+            busy["search"] = True
+            e["query"] = words
+            e["_results"] = None
+            show_results(None)
+            sstat.set("Searching every picture source… (up to a minute)")
+            b_search.configure(state="disabled")
 
             def say(m):
-                self.q.put(("call", lambda: win.winfo_exists() and busy["on"] and status.set(m)))
+                self.q.put(("call", lambda: win.winfo_exists() and sel["k"] == k and sstat.set(m)))
 
             def work():
                 err = ""
                 try:
-                    found = choices(words, item, cancel=lambda: not stop["open"], progress=say)
-                except Exception as e:
-                    found, err = [], str(e)
+                    found = choices(words, e, cancel=lambda: not win.winfo_exists(), progress=say)
+                except Exception as ex:
+                    found, err = [], str(ex)
 
                 def done():
-                    busy["on"] = False
+                    busy["search"] = False
                     if not win.winfo_exists():
                         return
-                    status.set(f"{len(found)} picture(s)" if not err else f"Search failed: {err[:80]}")
-                    show(found)
+                    b_search.configure(state="normal")
+                    e["_results"] = found
+                    e["_sstat"] = (f"{len(found)} free photo(s) for “{words}” — click one to "
+                                   + ("use it instead" if e.get("path") and e["action"] != "remove" else "add it")
+                                   if not err else f"Search failed: {err[:80]}")
+                    if sel["k"] == k:
+                        sstat.set(e["_sstat"])
+                        show_results(found)
                 self.q.put(("call", done))
             threading.Thread(target=work, daemon=True).start()
-        ttk.Button(sr, text="🔎 Search", command=search).pack(side="left")
-        ttk.Label(sr, textvariable=status, foreground=theme.MUTED).pack(side="left", padx=8)
         ent.bind("<Return>", search)
 
-        def close():
-            stop["open"] = False
-            win.destroy()
-        win.protocol("WM_DELETE_WINDOW", close)
-        ttk.Button(win, text="Close", command=close).pack(side="right", padx=14, pady=(0, 12))
-        search()
+        # ---------------- bottom bar
+        bar = ttk.Frame(win, padding=(16, 10))
+        bar.pack(fill="x", side="bottom")
 
-    def _pictures_window(self, items, swap, box, ev, choices=None, free=None):
-        """Every real picture with where it's from and its license: keep, swap, pick another or remove.
-        The render goes on when you press 'Use these pictures'."""
-        from PIL import Image, ImageTk
-        win = tk.Toplevel(self)
-        win.title("Check the pictures")
-        win.geometry(self._scaled(1180, 780))
-        head = ttk.Frame(win, padding=(14, 12, 14, 6))
-        head.pack(fill="x")
-        ttk.Label(head, text=f"{len(items)} real picture(s) in this video", style="H.TLabel").pack(side="left")
-        ttk.Label(head, text="   All free for monetized videos. ⟳ Swap tries the next result, 🔎 Search my own words lets "
-                             "you search and pick, ✕ Remove keeps the slide 3D only.", foreground=theme.MUTED).pack(
-            side="left")
-        outer = ttk.Frame(win)
-        outer.pack(fill="both", expand=True, padx=14)
-        cv = tk.Canvas(outer, highlightthickness=0, background=theme.SHEET_BG)
-        sb = ttk.Scrollbar(outer, orient="vertical", command=cv.yview)
-        cv.configure(yscrollcommand=sb.set)
-        cv.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-        inner = ttk.Frame(cv, padding=6)
-        cv.create_window(0, 0, window=inner, anchor="nw")
-        inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
-        cv.bind("<MouseWheel>", lambda e: cv.yview_scroll(int(-e.delta / 120), "units"))
-        items = [dict(it) for it in items]
-        thumbs, frames, cols = {}, {}, 3
-
-        def thumb(path, faded=False):
-            try:
-                im = Image.open(path).convert("RGB")
-                im.thumbnail((340, 200))
-                if faded:
-                    im = Image.blend(im, Image.new("RGB", im.size, "#888888"), 0.65)
-                return ImageTk.PhotoImage(im)
-            except Exception:
-                return None
-
-        def card(k):
-            it = items[k]
-            r, c = divmod(k, cols)
-            fr = ttk.Frame(inner, padding=8)
-            fr.grid(row=r, column=c, sticky="nsew", padx=6, pady=6)
-            img = thumb(it["path"], it["action"] == "remove")
-            thumbs[k] = img
-            if img:
-                ttk.Label(fr, image=img).pack(anchor="w")
-            ttk.Label(fr, text=f"Slide {it['slide'] + 1} · {it.get('headline', '')[:48]}",
-                      font=(theme.FAMILY, 10, "bold")).pack(anchor="w", pady=(6, 0))
-            if it.get("caption"):
-                ttk.Label(fr, text=f"Caption: {it['caption']}", wraplength=330).pack(anchor="w")
-            ttk.Label(fr, text=it.get("short", ""), foreground=theme.MUTED, wraplength=330).pack(anchor="w")
-            ttk.Label(fr, text=f"Source: {it.get('source', '')}", foreground=theme.MUTED).pack(anchor="w")
-            row = ttk.Frame(fr)
-            row.pack(anchor="w", pady=(6, 0))
-            if it["action"] == "remove":
-                ttk.Label(row, text="Removed", foreground=theme.OFF).pack(side="left")
-                ttk.Button(row, text="Undo", style="Small.TButton",
-                           command=lambda: set_action(k, "keep")).pack(side="left", padx=6)
-            elif it.get("_busy"):
-                ttk.Label(row, text="Looking for another free picture… (up to 40 s)").pack(side="left")
-            else:
-                ttk.Button(row, text="⟳ Swap", style="Small.TButton", command=lambda: do_swap(k)).pack(side="left")
-                if choices:
-                    ttk.Button(row, text="🔎 Search my own words", style="Small.TButton",
-                               command=lambda: self._picture_chooser(win, items[k], choices,
-                                                                     lambda c: pick(k, c))).pack(side="left", padx=(6, 0))
-                ttk.Button(row, text="✕ Remove", style="Small.TButton",
-                           command=lambda: set_action(k, "remove")).pack(side="left", padx=6)
-            if it.get("page"):
-                ttk.Button(row, text="License page ↗", style="Small.TButton",
-                           command=lambda: webbrowser.open(it["page"])).pack(side="left")
-            if it.get("_note"):
-                ttk.Label(fr, text=it["_note"], foreground=theme.OFF, wraplength=330).pack(anchor="w")
-            return fr
-
-        def refresh(k):
-            if k in frames:
-                frames[k].destroy()
-            frames[k] = card(k)
-
-        def set_action(k, act):
-            items[k]["action"] = act
-            items[k].pop("_note", None)
-            refresh(k)
-
-        def pick(k, c):
-            items[k] = dict(c, slide=items[k]["slide"], headline=items[k].get("headline", ""), action="keep")
-            refresh(k)
-
-        def do_swap(k):
-            items[k]["_busy"] = True
-            items[k].pop("_note", None)
-            refresh(k)
-
-            def work():
-                try:
-                    new = swap(items[k])
-                except Exception:
-                    new = None
-
-                def show():
-                    if not win.winfo_exists():
-                        return
-                    items[k].pop("_busy", None)
-                    if new:
-                        items[k] = dict(new)
-                    else:
-                        items[k]["_note"] = "No other free picture found for this slide — keep it or remove it."
-                    refresh(k)
-                self.q.put(("call", show))
-            threading.Thread(target=work, daemon=True).start()
-
-        for k in range(len(items)):
-            refresh(k)
-        bar = ttk.Frame(win, padding=14)
-        bar.pack(fill="x")
-
-        def finish(result):
-            box["result"] = result
-            win.destroy()
-            ev.set()
-
-        def go():
-            if any(it.get("_busy") for it in items):
+        def finish(ok):
+            if ok and any(e.get("_busy") for e in entries):
                 messagebox.showinfo("Pictures", "Still looking for a picture — one moment.", parent=win)
                 return
-            finish([{k: v for k, v in it.items() if not k.startswith("_")} for it in items])
+            out = None
+            if ok:
+                out = []
+                for e in entries:
+                    clean = {x: v for x, v in e.items() if not x.startswith("_")}
+                    if e["action"] == "remove" or (not e.get("path") and e.get("_orig")):
+                        out.append(dict(clean, action="remove"))
+                    elif e.get("path"):
+                        out.append(dict(clean, action="keep"))
+            on_done(out)
+            win.destroy()
 
-        free = [f for f in (free or []) if f["slide"] not in {it["slide"] for it in items}]
+        def none_all():
+            for k, e in enumerate(entries):
+                if not e.get("_busy"):
+                    e["action"] = "remove"
+                    draw_row(k)
+            show()
+        go_btn = ttk.Button(bar, text="", style="Accent.TButton", command=lambda: finish(True))
+        go_btn.pack(side="right")
+        ttk.Button(bar, text="No pictures at all", command=none_all).pack(side="right", padx=8)
+        ttk.Button(bar, text="Cancel" if live else "Cancel the render", command=lambda: finish(False)).pack(
+            side="left")
+        win.protocol("WM_DELETE_WINDOW", lambda: finish(live))
 
-        def add_picture():
-            left = [f for f in free if f["slide"] not in {it["slide"] for it in items}]
-            if not left:
-                messagebox.showinfo("Pictures", "Every slide that has room already has a picture.", parent=win)
+        def key(ev):
+            if ev.widget is ent:
                 return
-            dlg = tk.Toplevel(win)
-            dlg.title("Add a picture to a slide")
-            ttk.Label(dlg, text="Which slide?", padding=(12, 10, 12, 4)).pack(anchor="w")
-            names = [f"Slide {f['slide'] + 1}: {f['headline'][:60]}" for f in left]
-            v = tk.StringVar(value=names[0])
-            ttk.Combobox(dlg, textvariable=v, values=names, state="readonly", width=70).pack(padx=12)
-
-            def go2():
-                f = left[names.index(v.get())]
-                dlg.destroy()
-
-                def picked(c):
-                    items.append(dict(f, **{key: c.get(key) for key in ("path", "credit", "page", "short", "source",
-                                                                        "caption", "query")}, action="keep"))
-                    refresh(len(items) - 1)
-                self._picture_chooser(win, f, choices, picked)
-            ttk.Button(dlg, text="🔎 Find pictures", style="Accent.TButton", command=go2).pack(pady=10)
-
-        def remove_all():
-            for k in range(len(items)):
-                items[k]["action"] = "remove"
-                refresh(k)
-        win.protocol("WM_DELETE_WINDOW", lambda: finish(None))
-        ttk.Button(bar, text="🎬  Use these pictures", style="Accent.TButton", command=go).pack(side="right")
-        ttk.Button(bar, text="Remove all", command=remove_all).pack(side="right", padx=8)
-        if choices and free:
-            ttk.Button(bar, text="＋ Add a picture to a slide", command=add_picture).pack(side="left", padx=(12, 0))
-        ttk.Button(bar, text="Cancel the render", command=lambda: finish(None)).pack(side="left")
+            if ev.keysym in ("Down", "j"):
+                move(1)
+            elif ev.keysym in ("Up", "k"):
+                move(-1)
+            elif ev.keysym == "Return":
+                act("keep")
+            elif ev.keysym in ("Delete", "BackSpace"):
+                act("remove")
+        win.bind("<Key>", key)
+        win.bind("<Control-f>", lambda ev: (ent.focus_set(), ent.select_range(0, "end")))
+        for k in range(len(entries)):
+            draw_row(k)
+        select(sel["k"])
+        win.focus_set()
 
     # ------------------------------------------------------------------ 3D models
     def open_models(self):
