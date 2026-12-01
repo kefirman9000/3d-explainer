@@ -30,6 +30,8 @@ OUTPUT = os.path.join(APP_DIR, "output")
 SAMPLE = os.path.join(APP_DIR, "examples", "sample_project.json")
 MUSIC_DIR = os.path.join(APP_DIR, "music")
 AUDIO_EXT = (".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".opus")
+PIC_FITS = {"fit": "Whole picture, soft blurred edges", "black": "Whole picture, black edges",
+            "fill": "Fill the screen (edges cut off)"}
 PIC_STYLES = {"mixed": "Mostly full screen, now and then on an easel", "full": "Full screen only (slow zoom)",
               "framed": "On an easel in the 3D scene"}
 TONES = ["friendly, clear, a little funny", "calm and documentary", "energetic YouTuber", "serious and factual",
@@ -184,6 +186,7 @@ class App(tk.Tk):
         self.scene_style = sv(value=STYLES.get(s.get("scene_style", "3d"), STYLES["3d"]))
         self.flat_theme = sv(value=s.get("flat_theme", "Paper"))
         self.pic_style = sv(value=PIC_STYLES.get(s.get("picture_style"), PIC_STYLES["mixed"]))
+        self.pic_fit = sv(value=PIC_FITS.get(s.get("picture_fit"), PIC_FITS["fit"]))
         self.fmt = sv(value=s.get("format_choice", FORMATS[0]))
         self.length = sv(value=s.get("length_choice", "8 minutes"))
         self.extra = sv(value="")
@@ -354,9 +357,11 @@ class App(tk.Tk):
         ttk.Label(o2, text="Real pictures", font=big).pack(side="left", padx=(24, 8))
         ttk.Combobox(o2, textvariable=self.pics, state="readonly", width=6, font=big,
                      values=["Off", "Some", "Lots"]).pack(side="left")
-        ttk.Combobox(o2, textvariable=self.pic_style, state="readonly", width=34,
+        ttk.Combobox(o2, textvariable=self.pic_style, state="readonly", width=30,
                      values=list(PIC_STYLES.values())).pack(side="left", padx=6)
-        ttk.Checkbutton(o2, text="Approve pictures first (keep, swap or remove each)",
+        ttk.Combobox(o2, textvariable=self.pic_fit, state="readonly", width=28,
+                     values=list(PIC_FITS.values())).pack(side="left")
+        ttk.Checkbutton(o2, text="Approve pictures first",
                         variable=self.v["review_pictures"]).pack(side="left", padx=(12, 0))
         o4 = ttk.Frame(f)
         o4.pack(fill="x", pady=(10, 0))
@@ -777,6 +782,8 @@ class App(tk.Tk):
                                             state="readonly", width=8))
         row(pc, 1, "Shown", ttk.Combobox(pc, textvariable=self.pic_style, values=list(PIC_STYLES.values()),
                                          state="readonly", width=34))
+        ttk.Combobox(pc, textvariable=self.pic_fit, values=list(PIC_FITS.values()), state="readonly",
+                     width=30).grid(row=1, column=2, sticky="w")
         for r, (key, text) in enumerate((
                 ("review_pictures", "Let me check the pictures before the video is made (keep, swap, pick or "
                                     "remove each one)"),
@@ -985,6 +992,7 @@ class App(tk.Tk):
         s["scene_style"] = next((k for k, v in STYLES.items() if v == self.scene_style.get()), "3d")
         s["flat_theme"] = self.flat_theme.get() or "Paper"
         s["picture_style"] = next((k for k, v in PIC_STYLES.items() if v == self.pic_style.get()), "mixed")
+        s["picture_fit"] = next((k for k, v in PIC_FITS.items() if v == self.pic_fit.get()), "fit")
         s["format_choice"] = self.fmt.get()
         s["length_choice"] = self.length.get()
         s["easy_voice"] = self.easy_voice.get()

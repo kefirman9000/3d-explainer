@@ -11,7 +11,7 @@ import time
 import wave
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from .ffmpeg_util import ffmpeg_exe, run_quiet, nvenc_available, CREATE_NO_WINDOW
 
@@ -35,6 +35,7 @@ DEFAULTS = {
     "kinetic_3d": True,       # the most memorable line of each section: its key words land in solid 3D
     "review_scenes": False,   # approve every scene before the video is made (redo as often as you like)
     "extra_languages": [],    # also make the video in these languages (translated, re-voiced)
+    "picture_fit": "fit",     # fit: whole picture on soft blurred edges | black: whole picture on black | fill: cropped
     "scene_style": "3d",      # 3d | mixed (2D on a screen where it explains better) | 2d (stick figures)
     "flat_theme": "Paper",    # the 2D look (Stick Explainer's themes); screens in Mixed use Whiteboard
     "variety": True,          # no two scenes in a row look alike: new camera moves, or a real picture instead
@@ -303,22 +304,52 @@ def _kenburns(p, job, n, W, H, fps, words):
     from . import overlay
     src = Image.open(job["image"]).convert("RGB")
     sw, sh = src.size
-    scale = max(W / sw, H / sh) * 1.15
-    big = src.resize((int(sw * scale), int(sh * scale)), Image.LANCZOS)
-    bw, bh = big.size
     slide = job["slide"]
+    if job.get("fit"):
+        # the whole picture, fitted inside the frame (nothing cut off), on a soft blurred copy of itself
+        from PIL import ImageFilter
+        cover = max(W / sw, H / sh)
+        bg = src.resize((max(1, int(sw * cover / 10)), max(1, int(sh * cover / 10))), Image.BILINEAR)
+        bg = bg.filter(ImageFilter.GaussianBlur(4)).resize((int(sw * cover) + 2, int(sh * cover) + 2),
+                                                          Image.BILINEAR)
+        bx, by = (bg.width - W) // 2, (bg.height - H) // 2
+        bg = bg.crop((bx, by, bx + W, by + H))
+        bg = Image.blend(bg, Image.new("RGB", bg.size, (18, 20, 28)), 0.45)
+        if job.get("fit") == "black":   # plain black around the picture
+            bg = Image.new("RGB", (W, H), (0, 0, 0))
+        margin = 0.9 if H <= W else 0.94
+        fit = min(W * margin / sw, H * margin / sh)
+        big = src.resize((max(1, int(sw * fit * 1.06)), max(1, int(sh * fit * 1.06))), Image.LANCZOS)
+        shadow = Image.new("L", (W, H), 0)
     for i in range(n):
         t = i / fps
         k = i / max(1, n - 1)
-        z = 1.0 + 0.12 * k
-        cw = W * 1.0 / z * (bw / (W * 1.15)) if bw / W < bh / H else bw / 1.15 / z
-        ch = cw * H / W
-        if ch > bh:
-            ch = bh / z
-            cw = ch * W / H
-        x0 = (bw - cw) / 2 + (bw - cw) * 0.2 * (k - 0.5)
-        y0 = (bh - ch) / 2
-        img = big.crop((int(x0), int(y0), int(x0 + cw), int(y0 + ch))).resize((W, H), Image.BILINEAR)
+        if job.get("fit"):
+            z = (1.0 + 0.05 * k) / 1.06          # a gentle push-in that never crops the picture
+            fw, fh = max(1, int(big.width * z)), max(1, int(big.height * z))
+            fg = big.resize((fw, fh), Image.BILINEAR)
+            x, y = (W - fw) // 2, (H - fh) // 2
+            img = bg.copy()
+            if job.get("fit") != "black":   # a soft shadow lifts the picture off the blurred copy
+                d = ImageDraw.Draw(shadow)
+                d.rectangle([0, 0, W, H], fill=0)
+                d.rectangle([x + 6, y + 10, x + fw + 6, y + fh + 10], fill=150)
+                img.paste((0, 0, 0), (0, 0, W, H), shadow.filter(ImageFilter.GaussianBlur(14)))
+            img.paste(fg, (x, y))
+        else:
+            scale = max(W / sw, H / sh) * 1.15
+            if i == 0:
+                big = src.resize((int(sw * scale), int(sh * scale)), Image.LANCZOS)
+            bw, bh = big.size
+            z = 1.0 + 0.12 * k
+            cw = W * 1.0 / z * (bw / (W * 1.15)) if bw / W < bh / H else bw / 1.15 / z
+            ch = cw * H / W
+            if ch > bh:
+                ch = bh / z
+                cw = ch * W / H
+            x0 = (bw - cw) / 2 + (bw - cw) * 0.2 * (k - 0.5)
+            y0 = (bh - ch) / 2
+            img = big.crop((int(x0), int(y0), int(x0 + cw), int(y0 + ch))).resize((W, H), Image.BILINEAR)
         img = overlay.draw_caption(img, slide.get("caption", ""), t, job["theme"], "", H > W)
         if words:
             img = overlay.draw_words(img, words, t)
@@ -652,22 +683,24 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
         spec["_mb"] = bool(s.get("motion_blur", True))
         tr_in, tr_out = transition_pair(slides, i, s.get("transitions", "whip"))
         image, credit = images.get(i), ""
+        fit_pic = False
         ph = sl.get("photo") or {}
         pic_caption = ""
         if ph.get("_path") and os.path.isfile(ph["_path"]) and not image and s.get("pictures", "some") != "off":
             spec, image, credit = photo_layout(spec, ph, s, n_photo)
             n_photo += 1
+            fit_pic = s.get("picture_fit", "fit") if image and s.get("picture_fit", "fit") != "fill" else False
             if image and s.get("photo_captions", True):
                 pic_caption = ph.get("_caption", "")
         spec = scene_extras(sl, spec, s, voices[i], spans[i], mplan[i], i in kin)
         spec, flat = flat_spec(sl, spec, s, voices[i], image)
         key = _h(spec, sub, durs[i], W, H, fps, ss, theme, words, s.get("watermark"), image, credit, i == 0,
-                 i == len(slides) - 1, enc, renderer, tr_in, tr_out, flat, "v2")
+                 i == len(slides) - 1, enc, renderer, tr_in, tr_out, flat, fit_pic, "v2")
         jobs.append({"spec": spec, "slide": sub, "dur": durs[i], "W": W, "H": H, "fps": fps, "ss": ss, "theme": theme,
                      "out": os.path.join(cache, f"seg_{key}.mp4"), "encoder": enc, "seed": i, "words": words,
                      "watermark": s.get("watermark", ""), "image": image, "credit": credit,
                      "renderer": renderer, "trans_in": tr_in, "trans_out": tr_out, "pic_caption": pic_caption,
-                     "motion_blur": spec["_mb"], "flat": flat,
+                     "motion_blur": spec["_mb"], "flat": flat, "fit": fit_pic,
                      "fade_in": s["fade"] if i == 0 else 0, "fade_out": s["fade"] if i == len(slides) - 1 else 0})
     todo = [j for j in jobs if not (os.path.isfile(j["out"]) and os.path.getsize(j["out"]) > 1000)]
     workers = int(s.get("workers") or 0) or max(1, min(5 if renderer == "gpu" else (8 if enc == "nvenc" else 12),

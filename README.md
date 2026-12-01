@@ -119,7 +119,7 @@ It looks and works like Stick Explainer, in light or dark mode (🌙 in the top 
     - the topic's Wikipedia article provides its pictures
     - with **Lots**, plain slides get matching photos too
   - **How they're shown** (the *shown* option on the ★ Make tab):
-    - **Full screen** with a slow zoom
+    - **Full screen** with a slow zoom. Choose how it fits: the **whole picture on soft blurred edges** (the default), the **whole picture on black**, or **filling the screen** (the edges get cut off)
     - **In the 3D scene**, on an easel next to the 3D objects
     - **Mixed** (the default), which uses both
 - **Optional ComfyUI:** tick a slide (or let the writer flag one) and that slide uses a picture from your own ComfyUI text-to-image workflow. Use it for things the kit can't show, like a famous painting or an exact landmark.
