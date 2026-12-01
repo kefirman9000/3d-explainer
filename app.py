@@ -2756,6 +2756,9 @@ class App(tk.Tk):
                 w["get"].configure(text="⟳ Download again" if pid in have else "⬇ Download",
                                    state="disabled" if busy["pid"] else "normal")
                 w["rm"].configure(state="normal" if pid in have and not busy["pid"] else "disabled")
+                if w.get("cb") is not None:
+                    w["cb"].configure(state="disabled" if busy["pid"] else "normal")
+            update_pick()
             n = sum(int((i.get("check") or {}).get("usable", 0)) for i in have.values())
             disk = sum(AP.disk_size(p) for p in have)
             total.set(f"{len(have)} pack(s) installed · {n} models from packs in your library"
@@ -2840,11 +2843,18 @@ class App(tk.Tk):
                     last = pk["author"]
                 fr = ttk.Frame(inner, padding=(6, 3))
                 fr.grid(row=2 * r + 1, column=0, sticky="ew")
+                pick = tk.BooleanVar(value=picked.get(pid, False))
+                cb = ttk.Checkbutton(fr, variable=pick, command=lambda p=pid, v=pick: (picked.__setitem__(p, v.get()),
+                                                                                      update_pick()))
+                if not pk.get("own"):
+                    cb.pack(side="left")
+                else:
+                    ttk.Label(fr, text="", width=3).pack(side="left")
                 ttk.Label(fr, text=pk["name"], width=25, font=(theme.FAMILY, 10, "bold")).pack(side="left")
                 about = (pk.get("about") or "") + (f" · ~{pk['models']} models" if pk.get("models") else "")
                 ttk.Label(fr, text=about if len(about) <= 46 else about[:44].rstrip(" ,·") + "…", width=46,
                           foreground=theme.MUTED).pack(side="left")
-                size = ttk.Label(fr, text="", width=17, foreground=theme.MUTED)
+                size = ttk.Label(fr, text="", width=23, foreground=theme.MUTED)
                 size.pack(side="left")
                 st = ttk.Label(fr, text="", width=34)
                 st.pack(side="left", padx=6)
@@ -2856,9 +2866,117 @@ class App(tk.Tk):
                 if pk.get("page"):
                     ttk.Button(fr, text="Page ↗", style="Small.TButton",
                                command=lambda u=pk["page"]: webbrowser.open(u)).pack(side="left")
-                rows[pid] = {"status": st, "get": b_get, "rm": b_rm, "size": size}
+                rows[pid] = {"status": st, "get": b_get, "rm": b_rm, "size": size, "pick": pick, "cb": cb}
             refresh()
+            update_pick()
             sizes_job()
+
+        # ---- batch: tick packs (or "all") and download them one after another
+        picked, stop = {}, {"on": False}
+        sel_text = tk.StringVar(value="")
+
+        def chosen():
+            return [p for p in AP.PACKS if picked.get(p)]
+
+        def update_pick():
+            if not alive["on"]:
+                return
+            ps = chosen()
+            sz = sum(AP.cached_size(p) or 0 for p in ps)
+            sel_text.set(f"{len(ps)} selected" + (f" · {AP.human(sz)}" if sz else "") if ps else "")
+            try:
+                b_sel.configure(state="normal" if ps and not busy["pid"] else "disabled",
+                                text=f"⬇ Download selected ({len(ps)})" if ps else "⬇ Download selected")
+                b_all.configure(state="disabled" if busy["pid"] else "normal")
+                b_stop.configure(state="normal" if busy["pid"] == "_batch" else "disabled")
+            except NameError:
+                pass
+
+        def select_missing():
+            have = AP.installed()
+            on = not all(picked.get(p) for p in AP.PACKS if p not in have) or not any(picked.values())
+            for p, w in rows.items():
+                if p in AP.PACKS:
+                    picked[p] = on and p not in have
+                    w["pick"].set(picked[p])
+            update_pick()
+
+        def batch(pids):
+            if busy["pid"] or not pids:
+                return
+            sz = sum(AP.cached_size(p) or 0 for p in pids)
+            if not messagebox.askyesno("Download packs", f"Download {len(pids)} pack(s)"
+                                       + (f" (about {AP.human(sz)})" if sz else "") + " one after another?\n\n"
+                                       "You can keep using the app while they download.", parent=win):
+                return
+            busy["pid"] = "_batch"
+            stop["on"] = False
+            refresh()
+
+            def job():
+                done, failed, tried = [], [], set()
+                for n, pid in enumerate(pids, 1):
+                    if stop["on"] or not alive["on"]:
+                        break
+                    name = AP.PACKS[pid]["name"]
+                    say(pid, f"⬇ Waiting… ({n}/{len(pids)})")
+                    try:
+                        say(pid, f"⬇ Downloading… ({n}/{len(pids)})")
+                        AP.download(pid, self.log, cancel=lambda: stop["on"] or not alive["on"],
+                                    progress=lambda f, p=pid, n=n: say(p, f"⬇ {int(f * 100)}%  ({n}/{len(pids)})"))
+                        done.append(name)
+                    except Exception as e:
+                        if stop["on"]:
+                            break
+                        failed.append(f"{name}: {str(e)[:160]}")
+                        self.log(f"Asset pack {name}: {e}")
+                    tried.add(pid)
+                    picked[pid] = False
+                    self.q.put(("call", lambda p=pid: (rows[p]["pick"].set(False) if p in rows and alive["on"]
+                                                       else None, refresh() if alive["on"] else None)))
+                busy["pid"] = None
+                left = [p for p in pids if p not in tried]
+                for p in left:   # not reached yet: stay ticked, so "Download selected" carries on
+                    picked[p] = True
+                    self.q.put(("call", lambda p=p: rows[p]["pick"].set(True) if p in rows and alive["on"] else None))
+
+                def after():
+                    from vid3d import lib3d
+                    self.models_info.set(f"{lib3d.count()} models in your library")
+                    if not alive["on"]:
+                        return
+                    refresh()
+                    msg = f"Downloaded {len(done)} pack(s)."
+                    if failed:
+                        msg += f"\n\n{len(failed)} didn't work:\n" + "\n".join(failed[:8])
+                        msg += "\n\nFor those: Page ↗, download the zip in your browser, then 'Install a zip I " \
+                               "downloaded…'."
+                    if stop["on"] and left:
+                        msg = (f"Stopped. Downloaded {len(done)} pack(s); {len(left)} not downloaded yet. They're "
+                               "still ticked: press Download selected to carry on.") + msg[len(f"Downloaded {len(done)} pack(s)."):]
+                    (messagebox.showwarning if failed else messagebox.showinfo)("Download packs", msg, parent=win)
+                self.q.put(("call", after))
+            jobs.put(job)
+
+        top = ttk.Frame(win, padding=(14, 0, 14, 0))
+        top.pack(fill="x", before=outer)
+        ttk.Button(top, text="☑ Select all not installed", style="Small.TButton",
+                   command=select_missing).pack(side="left")
+        b_sel = ttk.Button(top, text="⬇ Download selected", style="Accent.TButton",
+                           command=lambda: batch(chosen()))
+        b_sel.pack(side="left", padx=8)
+        def get_all():
+            missing = [p for p in AP.PACKS if p not in AP.installed()]
+            if not missing:
+                messagebox.showinfo("Download all", "Every pack is already installed. Tick packs to download "
+                                                    "them again.", parent=win)
+                return
+            batch(missing)
+        b_all = ttk.Button(top, text="⬇ Download all", command=get_all)
+        b_all.pack(side="left")
+        b_stop = ttk.Button(top, text="■ Stop", command=lambda: stop.__setitem__("on", True))
+        b_stop.pack(side="left", padx=8)
+        ttk.Label(top, textvariable=sel_text, foreground=theme.MUTED).pack(side="left", padx=4)
 
         bar = ttk.Frame(win, padding=12)
         bar.pack(fill="x")
