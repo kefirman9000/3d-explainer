@@ -2442,18 +2442,47 @@ class App(tk.Tk):
                 txt = "⚠ only FBX models (not readable) — get its glTF/OBJ version"
             return txt
 
+        def size_text(pid):
+            dl = AP.human(AP.cached_size(pid)) if pid in AP.PACKS else ""
+            disk = AP.human(AP.disk_size(pid)) if pid in AP.installed() else ""
+            if disk:
+                return f"{disk} on disk" + (f" ({dl} zip)" if dl else "")
+            return f"{dl} download" if dl else ("checking size…" if pid in AP.PACKS else "")
+
+        def sizes_job():
+            """Read each pack's download size from its site (in the background; cached for a week)."""
+            todo = [pid for pid in rows if pid in AP.PACKS and not AP.cached_size(pid)]
+
+            def work():
+                for pid in todo:
+                    if not alive["on"]:
+                        return
+                    try:
+                        AP.download_size(pid)
+                    except Exception:
+                        pass
+                    self.q.put(("call", lambda pid=pid: (rows[pid]["size"].configure(
+                        text=size_text(pid) if AP.cached_size(pid) or pid in AP.installed() else "size unknown")
+                        if alive["on"] and pid in rows else None)))
+            if todo:
+                threading.Thread(target=work, daemon=True).start()
+
         def refresh():
             if not alive["on"]:
                 return
             have = AP.installed()
             for pid, w in rows.items():
+                if w.get("size") is not None and (AP.cached_size(pid) or pid in have):
+                    w["size"].configure(text=size_text(pid))
                 w["status"].configure(text=status_text(pid),
                                       foreground=theme.OK if pid in have else theme.MUTED)
                 w["get"].configure(text="⟳ Download again" if pid in have else "⬇ Download",
                                    state="disabled" if busy["pid"] else "normal")
                 w["rm"].configure(state="normal" if pid in have and not busy["pid"] else "disabled")
             n = sum(int((i.get("check") or {}).get("usable", 0)) for i in have.values())
-            total.set(f"{len(have)} pack(s) installed · {n} models from packs in your library")
+            disk = sum(AP.disk_size(p) for p in have)
+            total.set(f"{len(have)} pack(s) installed · {n} models from packs in your library"
+                      + (f" · {AP.human(disk)} on disk" if disk else ""))
 
         def worker():
             while alive["on"]:
@@ -2535,9 +2564,11 @@ class App(tk.Tk):
                 fr = ttk.Frame(inner, padding=(6, 3))
                 fr.grid(row=2 * r + 1, column=0, sticky="ew")
                 ttk.Label(fr, text=pk["name"], width=25, font=(theme.FAMILY, 10, "bold")).pack(side="left")
-                ttk.Label(fr, text=(pk.get("about") or "") + (f" · ~{pk['models']} models" if pk.get("models")
-                                                              else ""), width=50, foreground=theme.MUTED).pack(
-                    side="left")
+                about = (pk.get("about") or "") + (f" · ~{pk['models']} models" if pk.get("models") else "")
+                ttk.Label(fr, text=about if len(about) <= 46 else about[:44].rstrip(" ,·") + "…", width=46,
+                          foreground=theme.MUTED).pack(side="left")
+                size = ttk.Label(fr, text="", width=17, foreground=theme.MUTED)
+                size.pack(side="left")
                 st = ttk.Label(fr, text="", width=34)
                 st.pack(side="left", padx=6)
                 b_get = ttk.Button(fr, text="⬇ Download", style="Small.TButton", command=lambda p=pid: get(p))
@@ -2548,8 +2579,9 @@ class App(tk.Tk):
                 if pk.get("page"):
                     ttk.Button(fr, text="Page ↗", style="Small.TButton",
                                command=lambda u=pk["page"]: webbrowser.open(u)).pack(side="left")
-                rows[pid] = {"status": st, "get": b_get, "rm": b_rm}
+                rows[pid] = {"status": st, "get": b_get, "rm": b_rm, "size": size}
             refresh()
+            sizes_job()
 
         bar = ttk.Frame(win, padding=12)
         bar.pack(fill="x")

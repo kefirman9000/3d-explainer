@@ -118,6 +118,80 @@ def resolve(pack):
     return links[0]
 
 
+SIZES = os.path.join(lib3d.FOLDER, "_sizes.json")   # download sizes read from the sites (kept for a week)
+
+
+def _head_size(url):
+    """Content-Length of a download (following redirects only within the allowed sites), or 0."""
+    import requests
+    for _ in range(6):
+        if not _host_ok(url):
+            return 0
+        r = requests.head(url, headers=UA, timeout=15, allow_redirects=False)
+        if r.is_redirect:
+            url = urljoin(url, r.headers.get("Location", ""))
+            continue
+        n = int(r.headers.get("Content-Length") or 0)
+        if n:
+            return n
+        r = requests.get(url, headers=UA, timeout=15, stream=True)   # some servers only say it on GET
+        n = int(r.headers.get("Content-Length") or 0)
+        r.close()
+        return n
+    return 0
+
+
+def download_size(pid, max_age_days=7):
+    """Bytes the pack's zip takes to download (0 if the site doesn't say). Cached."""
+    try:
+        with open(SIZES, encoding="utf-8") as f:
+            cache = json.load(f)
+    except Exception:
+        cache = {}
+    hit = cache.get(pid)
+    if hit and time.time() - hit[1] < max_age_days * 86400:
+        return hit[0]
+    n = _head_size(resolve(PACKS[pid]))
+    cache[pid] = [n, time.time()]
+    try:
+        os.makedirs(lib3d.FOLDER, exist_ok=True)
+        with open(SIZES, "w", encoding="utf-8") as f:
+            json.dump(cache, f)
+    except OSError:
+        pass
+    return n
+
+
+def cached_size(pid):
+    try:
+        with open(SIZES, encoding="utf-8") as f:
+            return (json.load(f).get(pid) or [0])[0]
+    except Exception:
+        return 0
+
+
+def disk_size(pid):
+    """Bytes a pack takes in your library."""
+    total = 0
+    for root, _, files in os.walk(folder_of(pid)):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return total
+
+
+def human(n):
+    if not n:
+        return ""
+    for unit, k in (("GB", 1 << 30), ("MB", 1 << 20), ("KB", 1 << 10)):
+        if n >= k:
+            v = n / k
+            return f"{v:.1f} {unit}" if v < 10 else f"{v:.0f} {unit}"
+    return f"{n} B"
+
+
 def download(pid, log=print, progress=None, cancel=None):
     """Download and install a pack. Returns the install report (see check)."""
     pack = PACKS[pid]
@@ -145,6 +219,16 @@ def download(pid, log=print, progress=None, cancel=None):
                 progress(got / total)
     zpath = os.path.join(tmp_dir, pid + ".zip")
     os.replace(part, zpath)
+    try:   # the real size, for the window's Size column
+        cache = {}
+        if os.path.isfile(SIZES):
+            with open(SIZES, encoding="utf-8") as f:
+                cache = json.load(f)
+        cache[pid] = [os.path.getsize(zpath), time.time()]
+        with open(SIZES, "w", encoding="utf-8") as f:
+            json.dump(cache, f)
+    except Exception:
+        pass
     try:
         return install_zip(zpath, pid, pack, log)
     finally:
