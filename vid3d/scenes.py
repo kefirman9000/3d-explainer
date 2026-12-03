@@ -1866,11 +1866,14 @@ KEYWORDS = [
 
 
 def guess_scene(text, i=0):
-    t = " " + (text or "").lower() + " "
+    """A scene from the narration alone (no AI): the kit's keyword scenes when a whole keyword is said,
+    otherwise one built from the things, people and years the narration names (sanity.fallback)."""
+    from .sanity import fallback
+    fb = fallback(text or "")
+    if fb.get("type") in ("world", "globe"):  # things, people or places the narration actually names
+        return fb
+    t = (text or "").lower()
     for keys, spec in KEYWORDS:
-        if any(k in t for k in keys):
+        if any(re.search(r"\b" + re.escape(k) + r"\b", t) for k in keys):
             return copy.deepcopy(spec)
-    picks = ["lightbulb", "question", "book", "globe", "gear", "star", "magnifier", "trophy"]
-    return {"env": ["studio", "grass", "city", "studio"][i % 4], "objects": [{"model": picks[i % len(picks)],
-                                                                             "where": "center", "action": "turn"},
-                                                                            {"model": "teacher", "where": "left"}]}
+    return fb

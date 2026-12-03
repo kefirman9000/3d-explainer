@@ -312,9 +312,8 @@ def catalogue():
              walk_to/point_at/talk/look_at)", "effect": "optional EFFECT on this object"}}
    ENV: {env_names}
    MODEL: {model_names}{lib_line}
-   Any other simple real-world object or animal in 1-2 words is also allowed ("giraffe", "windmill", "piano"): it is
-   looked up in a free 3D model library; if none is found, it's shown as a sign with a matching icon (abstract
-   ideas work too: "justice", "vote", "password", "law"). Use "text" with "text": "1969" for big solid 3D words or
+   Any other simple real-world object or animal the narration names, in 1-2 words, is also allowed ("giraffe",
+   "piano"): it is looked up in a free 3D model library. Use "text" with "text": "1969" for big solid 3D words or
    numbers.
    WHERE: center, left, right, front, back, front_left, front_right, back_left, back_right, far_left, far_right,
           far, sky, sky_left, sky_right, above
@@ -351,9 +350,16 @@ def catalogue():
     "models": [MODEL, MODEL]}}
 CAMERA (any type): orbit, push, pull, rise, pan, still, fly, low, top.
 
-Rules: pick the scene that shows what the narration says. Use people models (man, woman, child, scientist,
-teacher, doctor, worker, astronaut, crowd, walker, runner, waver) for anything about people. Vary env, scene
-type and camera from slide to slide. Never invent numbers for charts. Labels are short."""
+Rules (most important):
+- Show ONLY what the narration says: every object must be a thing, animal or person the narration names. No
+  decorations, no symbols "for the idea" (no lightbulb for an idea, no trophy for success, no question mark)
+  unless the narration says that word. 1-3 objects is best.
+- The setting (env) is where the narration takes place. Slides in the same section stay in the same setting
+  unless the story moves. Use "studio" when there's no real place.
+- People: use a person model with the person's name as the label ("label": "Joe Pesci"). Two people talking:
+  "action": "talk" with "to".
+- When nothing physical fits: "big_number" for a number, "timeline" for dates, "globe" for places, or "title"
+  with 1-3 key words. Never invent numbers for charts. Labels are short."""
 
 
 def slide_rules(min_w=25, max_w=60):
@@ -733,6 +739,8 @@ def scenes_for_narrations(llm, narrations, title, log=print, cancel=None, batch=
     """Pick a 3D scene for lines that are already written (your own script, or a fallback)."""
     slides = [x for x in (clean_slide({"narration": t}, "", i) for i, t in enumerate(narrations)) if x]
     add_scenes(llm, slides, title, log, cancel, batch)
+    from . import sanity
+    sanity.fix_all(slides, title, log)
     for s in slides:   # your own script has no captions yet: a short one from the scene or the words
         if not s.get("caption"):
             words = re.findall(r"[\w'’-]+", s["narration"])
@@ -900,8 +908,12 @@ Return JSON: {{"title": "Short title with #shorts", "description": "1-2 sentence
             "language": language, "slides": slides}
 
 
-def finish(slides):
-    """Small fixes after writing: first slide of every section is marked, cameras vary, envs don't repeat 4x."""
+def finish(slides, fix=True, topic=""):
+    """Small fixes after writing: every scene checked against its narration (sanity.py), first slide of every
+    section marked, cameras vary."""
+    if fix:
+        from . import sanity
+        sanity.fix_all(slides, topic)
     prev_sec, prev_cam = None, None
     rng = random.Random(len(slides))
     for i, s in enumerate(slides):

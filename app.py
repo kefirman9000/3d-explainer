@@ -1599,7 +1599,7 @@ class App(tk.Tk):
     def _render(self, p, voice=None, draft=False):
         from vid3d.pipeline import render_project, slugify
         from vid3d.script import finish
-        finish(p["slides"])
+        finish(p["slides"], fix=False)
         s = dict(self.s)
         if draft:
             s.update(scene_style="2d", resolution="720p", quality="draft", make_thumbnail=False,
@@ -3133,7 +3133,10 @@ class App(tk.Tk):
         if not q:
             sl.pop("photo", None)
         try:
-            sl["scene"] = json.loads(self.e_scene.get("1.0", "end"))
+            new_scene = json.loads(self.e_scene.get("1.0", "end"))
+            if new_scene != sl.get("scene"):
+                sl["_scene_own"] = True  # your own scene: never tidied automatically
+            sl["scene"] = new_scene
         except json.JSONDecodeError as e:
             if not quiet:
                 messagebox.showerror("3D Explainer", f"The scene isn't valid JSON: {e}")

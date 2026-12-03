@@ -1782,12 +1782,13 @@ def resolve(name):
         return ALIASES[n]
     if n.endswith("s") and n[:-1] in MODELS:
         return n[:-1]
-    for k in MODELS:  # loose match: "red_car" -> car
-        if k in n.split("_"):
-            return k
-    for k, v in ALIASES.items():
-        if k in n.split("_"):
-            return v
+    # loose match on the main noun only (the last word): "red_car" -> car, but "house_alarm" is not a house
+    head = n.split("_")[-1]
+    for h in (head, head[:-1] if head.endswith("s") else head):
+        if h in MODELS:
+            return h
+        if h in ALIASES:
+            return ALIASES[h]
     return None
 
 
