@@ -165,6 +165,9 @@ def hits(topic, lang="en"):
         about = f"{name} {role} {desc} {info['about']} {title}"
         if CHILDREN.search(f"{name} {desc} {info['about']}") or BRANDS.search(f"{f} {info['caption']}"):
             continue
+        from . import ytrules
+        if not ytrules.allowed(f"{f} {desc} {info['about']}", name, f"{title} {topic}"):
+            continue
         if role:
             caption = f"{name}, {role} ({title})" if role != "setting" else f"{name}, where {title} is set"
         else:

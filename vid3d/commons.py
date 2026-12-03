@@ -141,6 +141,7 @@ def search(query, limit=12):
 
 
 LAST_CAPTION = {}  # query -> caption of the picture fetch_photo picked
+LAST_ABOUT = {}    # query -> what the picked picture's page says it shows (for YouTube's rules)
 
 
 def fetch_photo(query, folder, log=print, skip=(), topic=""):
@@ -151,14 +152,15 @@ def fetch_photo(query, folder, log=print, skip=(), topic=""):
     from . import imagesources
     imagesources.ALLOW_SA = ALLOW_SA
     imagesources.ALLOW_PEOPLE = ALLOW_PEOPLE
-    key = hashlib.sha1((query.lower() + "|rel2" + ("|sa" if ALLOW_SA else "") + ("|ppl" if ALLOW_PEOPLE else "") + "|"
+    key = hashlib.sha1((query.lower() + "|rel3" + ("|sa" if ALLOW_SA else "") + ("|ppl" if ALLOW_PEOPLE else "") + "|"
                         + imagesources.signature()
                         + ("|skip:" + "|".join(sorted(skip)) if skip else "")).encode()).hexdigest()[:12]
     meta_path = os.path.join(folder, key + ".txt")
     img_path = os.path.join(folder, key + ".jpg")
     if os.path.isfile(img_path) and os.path.isfile(meta_path):
-        credit, page, cap = (open(meta_path, encoding="utf-8").read().split("\n") + ["", ""])[:3]
+        credit, page, cap, about = (open(meta_path, encoding="utf-8").read().split("\n") + ["", "", ""])[:4]
         LAST_CAPTION[query] = cap
+        LAST_ABOUT[query] = about
         return img_path, credit, page
     try:
         hits = relevant([h for h in search(query) if h["page"] not in skip], query, topic)[:3]
@@ -180,8 +182,10 @@ def fetch_photo(query, folder, log=print, skip=(), topic=""):
                 im.thumbnail((2400, 2400))
             im.save(img_path, quality=92)
             with open(meta_path, "w", encoding="utf-8") as f:
-                f.write(h["credit"] + "\n" + h["page"] + "\n" + h.get("caption", ""))
+                f.write(h["credit"] + "\n" + h["page"] + "\n" + h.get("caption", "").replace("\n", " ") + "\n"
+                        + re.sub(r"\s+", " ", str(h.get("about", "")))[:600])
             LAST_CAPTION[query] = h.get("caption", "")
+            LAST_ABOUT[query] = str(h.get("about", ""))
             return img_path, h["credit"], h["page"]
         except Exception:
             continue
@@ -279,7 +283,8 @@ def choices(query, folder, topic="", n=8, log=print, skip=(), cancel=None, progr
         im.save(path, quality=92)
         return {"path": path, "credit": h["credit"], "page": h["page"], "caption": h.get("caption", ""),
                 "source": imagesources.source_of(h["credit"]) or "Wikimedia Commons",
-                "short": short_credit(h["credit"]), "relevance": round(score, 2), "_rank": -item[1]}
+                "short": short_credit(h["credit"]), "relevance": round(score, 2), "_rank": -item[1],
+                "about": str(h.get("about", ""))[:600], "warn": _warn(h, query, topic)}
     out = []
     ex = ThreadPoolExecutor(max_workers=6)
     pending = {ex.submit(grab, r) for r in ranked}
@@ -595,20 +600,17 @@ def on_topic(hit, topic):
     return bool(anchor & {_stem(w) for w in re.findall(r"[A-Za-z]{3,}", about)})
 
 
-# grim pictures never turn up in a video that isn't about them
-GRIM = re.compile(r"\b(war|wartime|battle|battlefield|soldiers?|troops?|army|armies|military|infantry|wehrmacht|"
-                  r"nazis?|corpses?|bod(y|ies) of|dead bodies|killed|casualt\w*|massacre|genocide|holocaust|"
-                  r"concentration camp|execution|executed|wounded|war crimes?|bomb(ing|ed|s)?|air raid|ruins of|"
-                  r"refugees?|prisoners? of war|pows?|gallows|lynch\w*|funeral|cemetery|graves?|morgue|"
-                  r"riot|riots|gunfire|shot dead|weapons?|rifles?|tanks? (crew|battalion)|propaganda)\b", re.I)
+def _warn(hit, query, topic):
+    from . import ytrules
+    v, why = ytrules.check(hit, query, topic)
+    return ("ⓘ YouTube: " + why) if v == "context" else ""
 
 
 def grim_ok(hit, query, topic, context=""):
-    about = " ".join(str(hit.get(x) or "") for x in ("about", "title", "caption"))
-    found = {m.group(0).lower() for m in GRIM.finditer(about)}
-    if not found:
-        return True
-    return bool(GRIM.search(f"{query} {topic} {context}"))
+    """YouTube's picture rules (ytrules.py): no gore, nudity, children, copyrighted media or private people;
+    war, weapons, disasters and the like only in a video about them."""
+    from . import ytrules
+    return ytrules.allowed(hit, query, topic, context)
 
 
 def relevant(hits, query, topic="", strict=False):

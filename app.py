@@ -2425,6 +2425,9 @@ class App(tk.Tk):
                          foreground=theme.TEXT, font=(theme.FAMILY, 9)).pack(anchor="w", padx=6)
                 tk.Label(card, text=c.get("source", ""), background=theme.SURFACE, foreground=theme.MUTED,
                          font=(theme.FAMILY, 8)).pack(anchor="w", padx=6, pady=(0, 4))
+                if c.get("warn"):
+                    tk.Label(card, text="ⓘ ads may be limited outside this topic", background=theme.SURFACE,
+                             foreground=theme.OFF, font=(theme.FAMILY, 8)).pack(anchor="w", padx=6, pady=(0, 4))
                 for w in [card] + card.winfo_children():
                     w.bind("<Button-1>", lambda ev, c=c: use(c))
 
@@ -2462,7 +2465,7 @@ class App(tk.Tk):
             b_none.configure(state="normal" if not e.get("_busy") else "disabled")
             b_next.configure(state="normal" if (e.get("query") or e.get("headline")) and not e.get("_busy")
                              else "disabled")
-            note.set(e.get("_note", ""))
+            note.set(e.get("_note") or (e.get("warn", "") if e.get("path") and e["action"] != "remove" else ""))
             q.set(e.get("query") or e.get("headline") or "")
             show_results(e.get("_results"))
             sstat.set(e.get("_sstat", "" if e.get("_results") is None else ""))

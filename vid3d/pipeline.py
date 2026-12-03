@@ -820,6 +820,18 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
             f.write("\nPictures:\n" + "\n".join(c.split(": ", 1)[-1] for c in credits) + "\n")
         if model_credits:
             f.write("\n3D models:\n" + "\n".join(model_credits) + "\n")
+    try:
+        from . import ytrules
+        ai = s.get("comfy_mode", "off") != "off" and bool(s.get("comfy_workflow")) and any(
+            s.get("comfy_mode") == "all" or sl.get("visual") == "comfy" for sl in slides)
+        clone = "clone" in str(s.get("voice", "")).lower()
+        with open(os.path.join(out_dir, "upload_checklist.txt"), "w", encoding="utf-8") as f:
+            f.write(ytrules.checklist(ai, clone))
+        if ai:
+            log("Reminder: this video has realistic AI pictures — tick 'Altered or synthetic content' when "
+                "uploading (see upload_checklist.txt).")
+    except Exception:
+        pass
     result = {"video": out, "srt": srt, "description": desc_path, "length": total, "shorts": []}
 
     if s.get("make_thumbnail", True):
@@ -1038,9 +1050,11 @@ def add_pictures(project, slides, s, out_dir, credits, log=print, check=None):
     topic = project.get("topic") or project.get("title", "")
     log("Finding real pictures (free for monetized videos)…")
 
-    def put(sl, q, path, credit, page, cap):
+    from . import ytrules
+
+    def put(sl, q, path, credit, page, cap, about="", kind="auto"):
         sl["photo"] = {"query": q, "_path": path, "_credit": credit or "", "_page": page or "",
-                       "_caption": cap or ""}
+                       "_caption": cap or "", "_about": (about or "")[:600], "_kind": kind}
         credits.append(f"{q}: {credit or ''} {page or ''}".strip())
 
     n = 0
@@ -1058,7 +1072,8 @@ def add_pictures(project, slides, s, out_dir, credits, log=print, check=None):
         path, credit, page = commons.fetch_photo(q, folder, lambda m: None,
                                                  topic="" if sl.get("photo_query_own") else topic)
         if path:
-            put(sl, q, path, credit, page, commons.LAST_CAPTION.get(q, ""))
+            put(sl, q, path, credit, page, commons.LAST_CAPTION.get(q, ""), commons.LAST_ABOUT.get(q, ""),
+                "own" if sl.get("photo_query_own") else "writer")
             n += 1
     if s.get("src_wikidata", True):
         # movies, shows, games, books, bands, famous people: the cast, people and places linked to the topic
@@ -1071,7 +1086,8 @@ def add_pictures(project, slides, s, out_dir, credits, log=print, check=None):
             for i, img in placed:
                 path = commons.download(img, folder)
                 if path:
-                    put(slides[i], img["name"] or img["file"], path, img["credit"], img["page"], img["caption"])
+                    put(slides[i], img["name"] or img["file"], path, img["credit"], img["page"], img["caption"],
+                        img.get("about", ""), "wikidata")
                     n += 1
             if pool:
                 log(f"  Wikidata: {len(pool)} free picture(s) of people and places linked to the topic, "
@@ -1087,9 +1103,13 @@ def add_pictures(project, slides, s, out_dir, credits, log=print, check=None):
             title, lang = commons.find_article(src or topic, lang)
             imgs = commons.article_images(title, lang) if title else []
             for i, img in commons.assign(slides, imgs, max_share=3):
+                ctx = f"{slides[i].get('caption', '')} {slides[i].get('narration', '')}"
+                if not ytrules.allowed(img["words"], "", topic, ctx):
+                    continue
                 path = commons.download(img, folder)
                 if path:
-                    put(slides[i], img["file"], path, img["credit"], img["page"], img.get("caption", ""))
+                    put(slides[i], img["file"], path, img["credit"], img["page"], img.get("caption", ""),
+                        img["words"], "wiki")
                     n += 1
         except Exception as e:
             log(f"  Wikipedia pictures skipped ({e.__class__.__name__})")
@@ -1106,7 +1126,7 @@ def add_pictures(project, slides, s, out_dir, credits, log=print, check=None):
                 check()
             path, credit, page = commons.fetch_photo(q, folder, lambda m: None, topic=topic)
             if path:
-                put(sl, q, path, credit, page, commons.LAST_CAPTION.get(q, ""))
+                put(sl, q, path, credit, page, commons.LAST_CAPTION.get(q, ""), commons.LAST_ABOUT.get(q, ""), "lots")
                 n += 1
     # variety: a 3D scene that would look like the one before gets a real picture instead (if one is found)
     for sl in slides:
@@ -1119,10 +1139,48 @@ def add_pictures(project, slides, s, out_dir, credits, log=print, check=None):
             check()
         path, credit, page = commons.fetch_photo(q, folder, lambda m: None, topic=topic)
         if path:
-            put(sl, q, path, credit, page, commons.LAST_CAPTION.get(q, ""))
+            put(sl, q, path, credit, page, commons.LAST_CAPTION.get(q, ""), commons.LAST_ABOUT.get(q, ""), "vary")
             n += 1
+    n -= youtube_picture_rules(slides, topic, log)
+    credits[:] = picture_credits(slides)
     log(f"  {n} new picture(s); {len(credits)} in the video")
     return n
+
+
+def youtube_picture_rules(slides, topic, log=print):
+    """YouTube's rules for the finished picture list (ytrules.py): nothing sensitive in the first seconds, a
+    second check of every picture against its slide, and pictures on at most ~40% of the slides (an image
+    slideshow isn't monetizable). Your own picks are only checked, never dropped for the share. Returns how many
+    pictures were taken out."""
+    from . import ytrules
+    out = 0
+
+    def drop(sl, why):
+        nonlocal out
+        log(f"  picture on '{(sl.get('caption') or '')[:40]}' left out: {why}")
+        sl["photo"] = None
+        out += 1
+    for i, sl in enumerate(slides):
+        ph = sl.get("photo") or {}
+        if not ph.get("_path") or ph.get("_kind") == "own":
+            continue
+        verdict, why = ytrules.check(" ".join([ph.get("_about", ""), ph.get("_caption", ""), ph.get("query", "")]),
+                                     ph.get("query", ""), topic, f"{sl.get('caption', '')} {sl.get('narration', '')}")
+        if verdict == "never":
+            drop(sl, why)
+        elif verdict == "context" and i == 0:
+            drop(sl, "sensitive pictures stay out of the first seconds (YouTube ad rules)")
+    have = [i for i, sl in enumerate(slides) if (sl.get("photo") or {}).get("_path")]
+    cap = max(1, int(len(slides) * ytrules.MAX_PICTURE_SHARE))
+    order = ["vary", "lots", "auto", "wiki", "wikidata", "writer"]
+    extra = sorted((i for i in have if slides[i]["photo"].get("_kind") != "own"),
+                   key=lambda i: (order.index(slides[i]["photo"].get("_kind", "auto"))
+                                  if slides[i]["photo"].get("_kind", "auto") in order else 0, -i))
+    while len(have) > cap and extra:
+        i = extra.pop(0)
+        drop(slides[i], "keeping pictures to about 40% of the video (YouTube's slideshow rule)")
+        have.remove(i)
+    return out
 
 
 def photos_needed(dur, secs):
@@ -1220,8 +1278,20 @@ def review_items(slides, topic=""):
                           "source": source_of(ph.get("_credit", "")) or "Wikimedia Commons",
                           "page": ph.get("_page", ""), "caption": ph.get("_caption", ""),
                           "query": ph.get("query", "") or sl.get("photo_query", ""),
-                          "tried": [ph.get("_page", "")], "action": "keep", "topic": topic})
+                          "tried": [ph.get("_page", "")], "action": "keep", "topic": topic,
+                          "warn": _yt_warn(ph, sl, topic, i)})
     return items
+
+
+def _yt_warn(ph, sl, topic, i):
+    from . import ytrules
+    v, why = ytrules.check(" ".join([ph.get("_about", ""), ph.get("_caption", ""), ph.get("query", "")]),
+                           ph.get("query", ""), topic, f"{sl.get('caption', '')} {sl.get('narration', '')}")
+    if v == "never":
+        return "⚠ YouTube: " + why
+    if v == "context":
+        return "ⓘ YouTube: " + why + (" — move it off the first slide" if i == 0 else "")
+    return ""
 
 
 def picture_choices(query, s, out_dir, item=None, cancel=None, progress=None, limit_s=60, n=8):
@@ -1269,7 +1339,8 @@ def apply_review(slides, items, s):
             if it.get("action") != "remove" and it.get("path"):
                 keep.append({"query": it.get("query", ""), "_path": it["path"], "_credit": it.get("credit", ""),
                              "_page": it.get("page", ""),
-                             "_caption": it.get("caption", "") if s.get("photo_captions", True) else ""})
+                             "_caption": it.get("caption", "") if s.get("photo_captions", True) else "",
+                             "_about": str(it.get("about", ""))[:600], "_kind": "own"})
         # parts not in the review (shouldn't happen) are left as they were
         reviewed = {it.get("part") or 0 for it in its}
         old = [sl.get("photo") or {}] + list(sl.get("photos_more") or [])
