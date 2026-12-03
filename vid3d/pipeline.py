@@ -43,7 +43,7 @@ DEFAULTS = {
     "variety": True,          # no two scenes in a row look alike: new camera moves, or a real picture instead
     "pictures": "some",       # off | some (the writer's picks + the Wikipedia article's) | lots (plain slides too)
     "picture_style": "mixed",  # mixed | framed (on an easel in the 3D scene) | full (whole screen, slow zoom)
-    "wiki_images": True, "photo_allow_sa": False, "photo_people": True, "credits_on_screen": True,
+    "wiki_images": True, "photo_allow_sa": False, "photo_rules": "safe", "photo_people": True, "credits_on_screen": True,
     "review_pictures": True,   # show every real picture before rendering: keep / swap / pick another / remove
     "photo_captions": True,    # a short caption saying what each picture shows
     "src_nasa": True, "src_openverse": True, "src_smithsonian": True, "src_met": True, "si_api_key": "",
@@ -826,7 +826,7 @@ def render_project(project, settings, out_dir, log=print, progress=None, cancel=
             s.get("comfy_mode") == "all" or sl.get("visual") == "comfy" for sl in slides)
         clone = "clone" in str(s.get("voice", "")).lower()
         with open(os.path.join(out_dir, "upload_checklist.txt"), "w", encoding="utf-8") as f:
-            f.write(ytrules.checklist(ai, clone))
+            f.write(ytrules.checklist(ai, clone, str(s.get("photo_rules", "safe")) == "relaxed"))
         if ai:
             log("Reminder: this video has realistic AI pictures — tick 'Altered or synthetic content' when "
                 "uploading (see upload_checklist.txt).")
@@ -1038,12 +1038,20 @@ def photo_layout(spec, ph, s, k=0):
     return spec, None, ""
 
 
+def _set_rules(s):
+    """'safe' (free for monetized videos, YouTube's ad-friendly picture rules) or 'relaxed'."""
+    from . import commons, imagesources, ytrules
+    on = str(s.get("photo_rules", "safe")) == "relaxed"
+    commons.RELAXED = imagesources.RELAXED = ytrules.RELAXED = on
+
+
 def add_pictures(project, slides, s, out_dir, credits, log=print, check=None):
     """Real pictures from Wikimedia Commons and the extra sources (imagesources.py) — only ones that are free
     for monetized videos. The writer's photo searches first, then the Wikipedia article's pictures, then (lots)
     plain slides. Never two pictures in a row (except the writer's own picks)."""
     from . import commons, imagesources
     commons.ALLOW_SA = imagesources.ALLOW_SA = bool(s.get("photo_allow_sa", False))
+    _set_rules(s)
     commons.ALLOW_PEOPLE = imagesources.ALLOW_PEOPLE = bool(s.get("photo_people", True))
     imagesources.configure(s)
     folder = os.path.join(out_dir, "photos")
@@ -1168,10 +1176,10 @@ def youtube_picture_rules(slides, topic, log=print):
                                      ph.get("query", ""), topic, f"{sl.get('caption', '')} {sl.get('narration', '')}")
         if verdict == "never":
             drop(sl, why)
-        elif verdict == "context" and i == 0:
+        elif verdict == "context" and i == 0 and not ytrules.RELAXED:
             drop(sl, "sensitive pictures stay out of the first seconds (YouTube ad rules)")
     have = [i for i, sl in enumerate(slides) if (sl.get("photo") or {}).get("_path")]
-    cap = max(1, int(len(slides) * ytrules.MAX_PICTURE_SHARE))
+    cap = len(slides) if ytrules.RELAXED else max(1, int(len(slides) * ytrules.MAX_PICTURE_SHARE))
     order = ["vary", "lots", "auto", "wiki", "wikidata", "writer"]
     extra = sorted((i for i in have if slides[i]["photo"].get("_kind") != "own"),
                    key=lambda i: (order.index(slides[i]["photo"].get("_kind", "auto"))
@@ -1194,6 +1202,7 @@ def photo_story(project, slides, durs, s, out_dir, log=print, check=None):
     is never used twice in the video; when a search runs dry a slide just keeps each photo up longer."""
     from . import commons, imagesources
     commons.ALLOW_SA = imagesources.ALLOW_SA = bool(s.get("photo_allow_sa", False))
+    _set_rules(s)
     commons.ALLOW_PEOPLE = imagesources.ALLOW_PEOPLE = bool(s.get("photo_people", True))
     imagesources.configure(s)
     folder = os.path.join(out_dir, "photos", "story")
@@ -1255,6 +1264,8 @@ def picture_credits(slides):
         for ph in [sl.get("photo") or {}] + list(sl.get("photos_more") or []):
             if not ph.get("_path"):
                 continue
+            if not ph.get("_credit") and not ph.get("_page"):
+                continue  # your own picture: nothing to credit
             line = f"{ph.get('query', '')}: {ph.get('_credit', '')} {ph.get('_page', '')}".strip()
             if line not in out:
                 out.append(line)
@@ -1298,6 +1309,7 @@ def picture_choices(query, s, out_dir, item=None, cancel=None, progress=None, li
     """Up to 8 free pictures for a search from every source that's switched on, best match first."""
     from . import commons, imagesources
     commons.ALLOW_SA = imagesources.ALLOW_SA = bool(s.get("photo_allow_sa", False))
+    _set_rules(s)
     commons.ALLOW_PEOPLE = imagesources.ALLOW_PEOPLE = bool(s.get("photo_people", True))
     imagesources.configure(s)
     topic = (item or {}).get("topic", "")
@@ -1365,6 +1377,10 @@ def picture_license_text(credits, s):
             "Library (NASA logos and anything crediting others skipped), Openverse (CC0 / PD / CC BY with commercial\n"
             "use), Smithsonian Open Access (CC0 only), The Met Open Access (CC0). Pictures of children are never used.\n"
             "People shown are for information only: don't use them in thumbnails or ads, or suggest they endorse you.\n\n")
+    if str(s.get("photo_rules", "safe")) == "relaxed":
+        head = ("Pictures in this video (RELAXED picture rules). Some may be licensed CC BY-NC (non-commercial)\n"
+                "or CC BY-ND (no derivatives): don't monetize this video, and keep every credit below in the\n"
+                "description. Pictures you added from your own computer aren't listed; you're responsible for them.\n\n")
     return head + "\n".join(credits) + "\n"
 
 

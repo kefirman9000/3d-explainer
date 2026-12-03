@@ -36,6 +36,7 @@ PIXABAY_KEY = ""     # free key from pixabay.com/api/docs
 KEYED = {"smithsonian": "SI_KEY", "pexels": "PEXELS_KEY", "pixabay": "PIXABAY_KEY"}
 ALLOW_SA = False     # mirrors commons.ALLOW_SA
 ALLOW_PEOPLE = True  # mirrors commons.ALLOW_PEOPLE
+RELAXED = False      # mirrors commons.RELAXED
 
 PEOPLE = re.compile(r"\b(portrait|people|person|persons|man|men|woman|women|girl|girls|boy|boys|child|children|"
                     r"kid|kids|baby|face|faces|selfie|crowd|astronaut|astronauts|crew|crewmember|"
@@ -74,7 +75,8 @@ def configure(s):
 
 def signature():
     """Changes when the source settings change (so cached picks are redone)."""
-    return ",".join(enabled()) + ("|sa" if ALLOW_SA else "") + ("|ppl" if ALLOW_PEOPLE else "")
+    return ",".join(enabled()) + ("|sa" if ALLOW_SA else "") + ("|ppl" if ALLOW_PEOPLE else "") + (
+        "|relaxed" if RELAXED else "")
 
 
 def _short(t, n=70):
@@ -116,18 +118,23 @@ def nasa(query, limit=20):
 
 
 # ---------------------------------------------------------------- Openverse
-OV_LICENSES = {"cc0": "CC0", "pdm": "Public domain", "by": "CC BY", "by-sa": "CC BY-SA"}
+OV_LICENSES = {"cc0": "CC0", "pdm": "Public domain", "by": "CC BY", "by-sa": "CC BY-SA", "by-nc": "CC BY-NC",
+               "by-nc-sa": "CC BY-NC-SA", "by-nd": "CC BY-ND", "by-nc-nd": "CC BY-NC-ND"}
+OV_RELAXED = ("by-nc", "by-nc-sa", "by-nd", "by-nc-nd")
 
 
 def openverse(query, limit=20):
-    lic = "cc0,pdm,by" + (",by-sa" if ALLOW_SA else "")
-    r = requests.get("https://api.openverse.org/v1/images/", headers=UA, timeout=12, params={
-        "q": query, "license": lic, "license_type": "commercial", "page_size": limit, "mature": "false"})
+    lic = "cc0,pdm,by" + (",by-sa" if ALLOW_SA or RELAXED else "") + ("," + ",".join(OV_RELAXED) if RELAXED else "")
+    params = {"q": query, "license": lic, "page_size": limit, "mature": "false"}
+    if not RELAXED:
+        params["license_type"] = "commercial"
+    r = requests.get("https://api.openverse.org/v1/images/", headers=UA, timeout=12, params=params)
     r.raise_for_status()
     out = []
     for h in r.json().get("results") or []:
         code = (h.get("license") or "").lower()
-        if code not in OV_LICENSES or (code == "by-sa" and not ALLOW_SA):
+        if code not in OV_LICENSES or (code == "by-sa" and not (ALLOW_SA or RELAXED)) or (
+                code in OV_RELAXED and not RELAXED):
             continue
         if (h.get("source") or "").lower() in ("wikimedia",):   # Commons is searched directly, with its warnings
             continue

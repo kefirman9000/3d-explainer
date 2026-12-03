@@ -16,8 +16,10 @@ API = "https://commons.wikimedia.org/w/api.php"
 FREE = re.compile(r"^(cc0|cc-zero|public domain|pd\b|pd-|no restrictions|cc by ?[1-4]\.\d|cc by$)", re.I)
 # Share-alike: commercial use is allowed, but whether "share-alike" reaches a video that shows the photo is
 # unclear — only used when the person turns it on.
+RELAXED_OK = re.compile(r"^cc[ -]by(-nc)?(-sa|-nd)?( ?[1-4]\.\d)?\b", re.I)
 SHARE_ALIKE = re.compile(r"^cc by-sa( ?[1-4]\.\d)?\b", re.I)
 ALLOW_SA = False  # set from the settings before searching
+RELAXED = False  # 'Relaxed' picture rules: also non-commercial / no-derivatives licenses, no ad-friendly limits
 ALLOW_PEOPLE = True  # pictures of identifiable people are allowed (informational use); children never are
 CHILDREN = re.compile(r"\b(child|children|kid|kids|baby|babies|infant|toddler|minor|minors|schoolgirl|schoolboy|"
                       r"schoolchildren|teen|teens|teenager|teenagers|boy|boys|girl|girls|pupil|pupils)\b", re.I)
@@ -29,11 +31,18 @@ def license_ok(lic, meta=None, allow_sa=None):
     Personality rights limit using a person to sell or endorse something, not showing them in an informational
     video, so with people allowed those files are used (never in the thumbnail)."""
     lic = (lic or "").strip()
-    if re.search(r"\b(nc|nd|non-?commercial|no ?deriv|fair use|non-free)\b", lic, re.I):
-        return False
-    sa = ALLOW_SA if allow_sa is None else allow_sa
-    if not (FREE.match(lic) or (sa and SHARE_ALIKE.match(lic))):
-        return False
+    if RELAXED:
+        # any Creative Commons or public-domain license (NC/ND too); never 'fair use', 'non-free' or unknown
+        if re.search(r"\b(fair use|non-free|all rights reserved|copyrighted)\b", lic, re.I):
+            return False
+        if not (FREE.match(lic) or RELAXED_OK.match(lic)):
+            return False
+    else:
+        if re.search(r"\b(nc|nd|non-?commercial|no ?deriv|fair use|non-free)\b", lic, re.I):
+            return False
+        sa = ALLOW_SA if allow_sa is None else allow_sa
+        if not (FREE.match(lic) or (sa and SHARE_ALIKE.match(lic))):
+            return False
     restr = _strip(((meta or {}).get("Restrictions") or {}).get("value", "")).lower()
     if any(w in restr for w in ("trademark", "insignia")):
         return False
@@ -152,6 +161,7 @@ def fetch_photo(query, folder, log=print, skip=(), topic=""):
     from . import imagesources
     imagesources.ALLOW_SA = ALLOW_SA
     imagesources.ALLOW_PEOPLE = ALLOW_PEOPLE
+    imagesources.RELAXED = RELAXED
     key = hashlib.sha1((query.lower() + "|rel3" + ("|sa" if ALLOW_SA else "") + ("|ppl" if ALLOW_PEOPLE else "") + "|"
                         + imagesources.signature()
                         + ("|skip:" + "|".join(sorted(skip)) if skip else "")).encode()).hexdigest()[:12]
@@ -230,6 +240,7 @@ def choices(query, folder, topic="", n=8, log=print, skip=(), cancel=None, progr
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
     from . import imagesources
     imagesources.ALLOW_SA, imagesources.ALLOW_PEOPLE = ALLOW_SA, ALLOW_PEOPLE
+    imagesources.RELAXED = RELAXED
     deadline = time.time() + limit_s
     say = progress or (lambda m: None)
     skip = set(x for x in skip or () if x)

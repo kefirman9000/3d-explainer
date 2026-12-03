@@ -71,6 +71,9 @@ def _names(text):
     return {w.lower() for w in re.findall(r"\b[A-Z][a-z]{2,}\b", text or "")}
 
 
+RELAXED = False  # 'Relaxed' picture rules: war, weapons, disasters... allowed anywhere (not ad-friendly)
+
+
 def check(hit, query="", topic="", context="", source=""):
     """('ok' | 'context' | 'never', reason). 'context' means: fine for this video, but it may limit ads anywhere
     the subject isn't the point, so keep it out of the first seconds and the thumbnail.
@@ -88,6 +91,8 @@ def check(hit, query="", topic="", context="", source=""):
         if not named:
             return "never", "an unnamed private person (privacy)"
     found = {x.group(0).lower() for x in CONTEXT.finditer(text)}
+    if found and RELAXED:
+        return "context", "shows " + ", ".join(sorted(found)[:3]) + " — ads may be limited (relaxed rules)"
     if found:
         about = f"{query} {topic} {context}"
         if CONTEXT.search(about):
@@ -113,7 +118,14 @@ UPLOAD_CHECKLIST = """Before you upload (YouTube's rules):
 """
 
 
-def checklist(used_ai_pictures, cloned_voice=False):
+RELAXED_NOTE = """- RELAXED picture rules were on: some pictures may be non-commercial (CC BY-NC) or no-derivatives
+  (CC BY-ND), and sensitive pictures weren't limited. Don't monetize this video (NC licenses forbid it),
+  keep every credit in the description, and check picture_licenses.txt. Pictures you added from your own
+  computer are your responsibility.
+"""
+
+
+def checklist(used_ai_pictures, cloned_voice=False, relaxed=False):
     if used_ai_pictures or cloned_voice:
         ai = ("YES. This video has " + " and ".join(x for x in (
             "realistic AI-made pictures (ComfyUI)" if used_ai_pictures else "",
@@ -121,4 +133,4 @@ def checklist(used_ai_pictures, cloned_voice=False):
     else:
         ai = ("No. The 3D scenes are clearly animated and the photos are real. A standard AI narrator voice "
               "doesn't need it.")
-    return UPLOAD_CHECKLIST.format(ai=ai)
+    return UPLOAD_CHECKLIST.format(ai=ai) + (RELAXED_NOTE if relaxed else "")

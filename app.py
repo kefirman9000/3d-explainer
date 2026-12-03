@@ -32,6 +32,8 @@ MUSIC_DIR = os.path.join(APP_DIR, "music")
 AUDIO_EXT = (".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".opus")
 PIC_FITS = {"fit": "Whole picture, soft blurred edges", "black": "Whole picture, black edges",
             "fill": "Fill the screen (edges cut off)"}
+PIC_RULES = {"safe": "Safe for monetized videos (recommended)",
+             "relaxed": "Relaxed: also non-commercial / no-derivative licenses, no ad-friendly limits"}
 PIC_STYLES = {"mixed": "Mostly full screen, now and then on an easel", "full": "Full screen only (slow zoom)",
               "framed": "On an easel in the 3D scene"}
 TONES = ["friendly, clear, a little funny", "calm and documentary", "energetic YouTuber", "serious and factual",
@@ -196,6 +198,7 @@ class App(tk.Tk):
         self.photo_secs = sv(value=f"{int(s.get('photo_secs', 6))} seconds")
         self.flat_theme = sv(value=s.get("flat_theme", "Paper"))
         self.pic_style = sv(value=PIC_STYLES.get(s.get("picture_style"), PIC_STYLES["mixed"]))
+        self.pic_rules = sv(value=PIC_RULES.get(s.get("photo_rules"), PIC_RULES["safe"]))
         self.pic_fit = sv(value=PIC_FITS.get(s.get("picture_fit"), PIC_FITS["fit"]))
         self.fmt = sv(value=s.get("format_choice", FORMATS[0]))
         self.length = sv(value=s.get("length_choice", "8 minutes"))
@@ -847,6 +850,7 @@ class App(tk.Tk):
         ttk.Label(pr, textvariable=self.photo_info, foreground=theme.OK).pack(side="left")
         ttk.Button(pr, text="🔎 Find a picture", style="Small.TButton", command=self.find_picture).pack(
             side="left", padx=6)
+        ttk.Button(pr, text="📁 My picture", style="Small.TButton", command=self.own_picture).pack(side="left")
         self.real_img = tk.BooleanVar(value=False)
         ttk.Checkbutton(pr, text="ComfyUI picture for this slide", variable=self.real_img).pack(side="right")
         self.slide_look = tk.StringVar(value="Auto")
@@ -1150,6 +1154,25 @@ class App(tk.Tk):
                            "render saves picture_licenses.txt.",
                   foreground=theme.MUTED, wraplength=self._px(520), justify="left").grid(row=12, column=0,
                                                                                        columnspan=2, sticky="w")
+        rr = ttk.Frame(pc)
+        rr.grid(row=13, column=1, sticky="w", padx=6, pady=(8, 0))
+        rules = ttk.Combobox(rr, textvariable=self.pic_rules, values=list(PIC_RULES.values()), state="readonly",
+                             width=62)
+        rules.pack(side="left")
+        ttk.Label(pc, text="Picture rules").grid(row=13, column=0, sticky="w", pady=(8, 0))
+        rules_note = tk.StringVar()
+        ttk.Label(pc, textvariable=rules_note, foreground=theme.OFF, wraplength=self._px(520),
+                  justify="left").grid(row=14, column=0, columnspan=2, sticky="w")
+
+        def rules_changed(*a):
+            relaxed = self.pic_rules.get() == PIC_RULES["relaxed"]
+            rules_note.set("Relaxed: pictures may be non-commercial (CC BY-NC) — don't monetize videos made "
+                           "this way. War, weapons and disasters can appear on any slide, so ads may be limited. "
+                           "Gore, nudity, children and copyrighted stills/posters are still skipped. To use any "
+                           "picture you like, add it from your computer in the Pictures window (📁 My picture)."
+                           if relaxed else "")
+        self.pic_rules.trace_add("write", rules_changed)
+        rules_changed()
 
         md = ttk.LabelFrame(b, text="3D models (free CC0)")
         md.pack(fill="x")
@@ -1342,6 +1365,7 @@ class App(tk.Tk):
             s["photo_secs"] = 6
         s["flat_theme"] = self.flat_theme.get() or "Paper"
         s["picture_style"] = next((k for k, v in PIC_STYLES.items() if v == self.pic_style.get()), "mixed")
+        s["photo_rules"] = next((k for k, v in PIC_RULES.items() if v == self.pic_rules.get()), "safe")
         s["picture_fit"] = next((k for k, v in PIC_FITS.items() if v == self.pic_fit.get()), "fit")
         s["format_choice"] = self.fmt.get()
         s["length_choice"] = self.length.get()
@@ -2168,6 +2192,41 @@ class App(tk.Tk):
         out = os.path.join(OUTPUT, slugify((self.project or {}).get("title", "video")))
         return picture_choices(q, self.collect(), out, item, cancel, progress)
 
+    def _own_picture_candidate(self, parent=None):
+        """Pick a picture file from this computer: a picture dict for the review window / a slide, or None."""
+        p = filedialog.askopenfilename(parent=parent or self, title="A picture for this slide",
+                                       filetypes=[("Pictures", "*.jpg *.jpeg *.png *.webp *.bmp"),
+                                                  ("All files", "*.*")])
+        if not p:
+            return None
+        try:
+            from PIL import Image
+            with Image.open(p) as im:
+                im.verify()
+        except Exception:
+            messagebox.showerror("Picture", "That file isn't a picture this app can read.", parent=parent or self)
+            return None
+        name = os.path.splitext(os.path.basename(p))[0].replace("_", " ").replace("-", " ")
+        return {"path": p, "credit": "", "page": "", "short": "Your own picture", "source": "Your computer",
+                "caption": name[:60], "license": "your own", "query": name[:60], "about": name}
+
+    def own_picture(self):
+        """Scenes tab: a picture from this computer on the selected slide."""
+        i = self.sel
+        if i is None or not self.project:
+            return
+        c = self._own_picture_candidate()
+        if not c:
+            return
+        self.apply_slide(quiet=True)
+        sl = self.project["slides"][i]
+        sl["photo"] = {"query": c["query"], "_path": c["path"], "_credit": "", "_page": "", "_caption": c["caption"],
+                       "_kind": "own"}
+        sl["photo_query"] = c["query"]
+        self.show_slide()
+        self.refresh_list()
+        self.slide_list.selection_set(i)
+
     def find_picture(self):
         """Scenes tab: the picture window, on this slide (every other slide is there too)."""
         i = self.sel
@@ -2276,8 +2335,9 @@ class App(tk.Tk):
         left.pack_propagate(False)
         ttk.Button(left, text="＋  Add a photo", style="Accent.TButton",
                    command=lambda: add_photo()).pack(fill="x", padx=(0, 6), pady=(0, 2))
-        ttk.Label(left, text="Pick a slide, then search and click a photo to add it.", foreground=theme.MUTED,
-                  font=(theme.FAMILY, 9)).pack(anchor="w", pady=(0, 6))
+        ttk.Label(left, text="Pick a slide, then search and click a photo to add it. Drag any search result (or "
+                        "a slide's photo) onto another slide here to put it there.", foreground=theme.MUTED,
+                  font=(theme.FAMILY, 9), wraplength=self._px(310), justify="left").pack(anchor="w", pady=(0, 6))
         lcv = tk.Canvas(left, highlightthickness=0, background=theme.SHEET_BG)
         lsb = ttk.Scrollbar(left, orient="vertical", command=lcv.yview)
         lcv.configure(yscrollcommand=lsb.set)
@@ -2324,7 +2384,7 @@ class App(tk.Tk):
             tk.Label(fr, text=st, background=bg, foreground=col, font=(theme.FAMILY, 9), anchor="w").grid(
                 row=1, column=1, sticky="nw")
             for w in [fr, box_] + fr.winfo_children() + box_.winfo_children():
-                w.bind("<Button-1>", lambda ev, k=k: select(k))
+                bind_drag(w, "row", k)
 
         for k in range(len(entries)):
             fr = tk.Frame(lst, background=theme.SURFACE, highlightthickness=1, cursor="hand2")
@@ -2373,6 +2433,7 @@ class App(tk.Tk):
         ent.pack(side="left", fill="x", expand=True, padx=8)
         b_search = ttk.Button(sf, text="🔎 Search", command=lambda: search())
         b_search.pack(side="left")
+        ttk.Button(sf, text="📁 My picture…", command=lambda: own_picture()).pack(side="left", padx=(6, 0))
         sstat = tk.StringVar()
         ttk.Label(right, textvariable=sstat, foreground=theme.MUTED).pack(anchor="w")
         rwrap = ttk.Frame(right)
@@ -2429,7 +2490,7 @@ class App(tk.Tk):
                     tk.Label(card, text="ⓘ ads may be limited outside this topic", background=theme.SURFACE,
                              foreground=theme.OFF, font=(theme.FAMILY, 8)).pack(anchor="w", padx=6, pady=(0, 4))
                 for w in [card] + card.winfo_children():
-                    w.bind("<Button-1>", lambda ev, c=c: use(c))
+                    bind_drag(w, "result", c)
 
         def show():
             k = sel["k"]
@@ -2508,6 +2569,156 @@ class App(tk.Tk):
             draw_row(k)
             if sel["k"] == k:
                 show()
+
+        # ---------------- drag and drop: results (or a slide's photo) onto any slide in the list
+        KEEP = ("slide", "part", "multi", "headline", "narration", "topic", "_orig", "_results", "_sstat")
+
+        def has_pic(e):
+            return bool(e.get("path")) and e["action"] != "remove"
+
+        def picture_of(e):
+            return {x: v for x, v in e.items() if x not in KEEP + ("action", "tried") and not x.startswith("_")}
+
+        def clear(k, note=""):
+            e = entries[k]
+            entries[k] = dict({x: e[x] for x in KEEP if x in e}, action="none", query=e.get("query"),
+                              tried=e.get("tried") or [])
+            if note:
+                entries[k]["_note"] = note
+
+        def label_of(k):
+            e = entries[k]
+            return f"slide {e['slide'] + 1}" + (chr(ord("a") + (e.get("part") or 0))
+                                                if part_count(e["slide"]) > 1 else "")
+
+        def drop_result(c, k):
+            """A search result dropped on slide k: it goes there. The same photo is never on two slides: if it
+            was already on another one, it moves."""
+            if entries[k].get("_busy"):
+                return
+            for j, x in enumerate(entries):
+                if j != k and has_pic(x) and x.get("path") == c.get("path"):
+                    clear(j, f"Its photo moved to {label_of(k)}.")
+                    draw_row(j)
+            use(c, k)
+            entries[k].pop("_note", None)
+            sstat.set(f"✓ Added to {label_of(k)}: {entries[k].get('headline') or ''}"[:120])
+
+        def drop_row(src, k):
+            """A slide's photo dropped on another slide: the two swap (or it moves when that slide has none)."""
+            if src == k or entries[src].get("_busy") or entries[k].get("_busy") or not has_pic(entries[src]):
+                return
+            pa = picture_of(entries[src])
+            pb = picture_of(entries[k]) if has_pic(entries[k]) else None
+            use(pa, k)
+            if pb:
+                use(pb, src)
+            else:
+                clear(src, f"Its photo moved to {label_of(k)}.")
+            for j in (src, k):
+                entries[j].pop("_note", None) if j == k else None
+                draw_row(j)
+            show()
+            sstat.set(f"✓ {'Swapped' if pb else 'Moved'}: {label_of(src)} ↔ {label_of(k)}" if pb else
+                      f"✓ Moved the photo from {label_of(src)} to {label_of(k)}")
+
+        drag = {"kind": None, "what": None, "x": 0, "y": 0, "on": False, "ghost": None, "over": None}
+
+        def row_at(xr, yr):
+            w = win.winfo_containing(xr, yr)
+            for _ in range(40):
+                if w is None:
+                    break
+                if w in rows:
+                    return rows.index(w)
+                if w is big:
+                    return sel["k"]
+                w = getattr(w, "master", None)
+            return None
+
+        def hover(k):
+            old = drag["over"]
+            if old == k:
+                return
+            if old is not None and old < len(rows) and rows[old].winfo_exists():
+                rows[old].configure(highlightthickness=1,
+                                    highlightbackground=theme.ACCENT if old == sel["k"] else theme.BORDER)
+            if k is not None:
+                rows[k].configure(highlightthickness=3, highlightbackground=theme.ACCENT)
+            drag["over"] = k
+
+        def press(ev, kind, what):
+            drag.update(kind=kind, what=what, x=ev.x_root, y=ev.y_root, on=False, over=None)
+
+        def motion(ev):
+            if drag["kind"] is None:
+                return
+            if not drag["on"]:
+                if abs(ev.x_root - drag["x"]) + abs(ev.y_root - drag["y"]) < 8:
+                    return
+                if drag["kind"] == "row" and not has_pic(entries[drag["what"]]):
+                    return  # nothing to carry
+                drag["on"] = True
+                path = drag["what"]["path"] if drag["kind"] == "result" else entries[drag["what"]]["path"]
+                g = tk.Toplevel(win)
+                g.overrideredirect(True)
+                try:
+                    g.attributes("-alpha", 0.85)
+                    g.attributes("-topmost", True)
+                except Exception:
+                    pass
+                im = photo(path, (140, 90))
+                tk.Label(g, image=im or "", text="" if im else "photo", background=theme.ACCENT,
+                         borderwidth=2, relief="solid").pack()
+                drag["ghost"] = g
+                win.configure(cursor="fleur")
+            drag["ghost"].geometry(f"+{ev.x_root + 16}+{ev.y_root + 12}")
+            hover(row_at(ev.x_root, ev.y_root))
+            ly = ev.y_root - lcv.winfo_rooty()
+            if 0 <= ev.x_root - lcv.winfo_rootx() <= lcv.winfo_width() + 30:
+                if ly < 40:
+                    lcv.yview_scroll(-1, "units")
+                elif ly > lcv.winfo_height() - 40:
+                    lcv.yview_scroll(1, "units")
+
+        def release(ev):
+            kind, what, was = drag["kind"], drag["what"], drag["on"]
+            target = row_at(ev.x_root, ev.y_root) if was else None
+            if drag["ghost"] is not None:
+                drag["ghost"].destroy()
+            hover(None)
+            drag.update(kind=None, what=None, on=False, ghost=None)
+            win.configure(cursor="")
+            if kind is None:
+                return
+            if not was:  # a plain click
+                if kind == "result":
+                    use(what)
+                else:
+                    select(what)
+                return
+            if target is None:
+                return
+            if kind == "result":
+                drop_result(what, target)
+            else:
+                drop_row(what, target)
+            update_counts()
+
+        def bind_drag(w, kind, what):
+            w.bind("<ButtonPress-1>", lambda ev: press(ev, kind, what))
+            w.bind("<B1-Motion>", motion)
+            w.bind("<ButtonRelease-1>", release)
+
+        bind_drag(big, "row", None)
+        big.bind("<ButtonPress-1>", lambda ev: press(ev, "row", sel["k"]))
+
+        def own_picture():
+            """Any picture from your computer, for the slide shown (you decide whether you may use it)."""
+            c = self._own_picture_candidate(win)
+            if c:
+                use(c)
+                sstat.set(f"✓ Your picture is on {label_of(sel['k'])}. Drag it to another slide if it fits better.")
 
         def add_photo():
             """Jump to the next slide without a photo (from the one shown) and search for it."""
@@ -2604,6 +2815,7 @@ class App(tk.Tk):
                     e["_results"] = found
                     e["_sstat"] = (f"{len(found)} free photo(s) for “{words}” — click one to "
                                    + ("use it instead" if e.get("path") and e["action"] != "remove" else "add it")
+                                   + ", or drag it onto any slide on the left"
                                    if not err else f"Search failed: {err[:80]}")
                     if sel["k"] == k:
                         sstat.set(e["_sstat"])
