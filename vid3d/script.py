@@ -367,6 +367,9 @@ def slide_rules(min_w=25, max_w=60):
 - "photo_query": a short search for a REAL photo that fits this slide (a real place, object, animal, event,
   artwork or famous person, e.g. "Saturn V launch", "Colosseum Rome", "humpback whale"), or "" when a photo
   wouldn't help. Use it on about one slide in three, never for abstract ideas. The photo is shown next to the 3D.
+  For a movie, TV show, book or game, search for REAL things only: the filming location or real place, the
+  actor's or author's name, the director, the real event it's based on (e.g. "Macaulay Culkin",
+  "Home Alone house Winnetka") — never a plot moment or a character's name alone.
 - "needs_real_image": true only if the 3D kit truly cannot show it (a specific famous person's face, a famous
   painting or landmark, an exact historical photo). Usually false.
 
@@ -574,7 +577,8 @@ def narration_rules(min_w=25, max_w=60):
 - "caption": short on-screen headline (max 7 words).
 - "photo_query": a short search for a REAL photo that fits this slide (a real place, object, animal, event,
   artwork or famous person, e.g. "Saturn V launch", "Colosseum Rome"), or "" when a photo wouldn't help. Use it on
-  about one slide in three, never for abstract ideas."""
+  about one slide in three, never for abstract ideas. For a movie, TV show, book or game, search for REAL
+  things only (the filming location, the actor's or author's name, the director) — never a plot moment."""
 
 
 def _split_points(points, parts):

@@ -254,7 +254,12 @@ def choices(query, folder, topic="", n=8, log=print, skip=(), cancel=None, progr
         if h["page"] in skip or h["page"] in seen:
             continue
         seen.add(h["page"])
-        ranked.append((relevance(h, query, topic), -k, h))
+        if not grim_ok(h, query, topic):
+            continue
+        sc = relevance(h, query, topic)
+        if topic and not on_topic(h, topic):
+            sc *= 0.3  # still shown when you search, just after the ones about the video's topic
+        ranked.append((sc, -k, h))
     ranked.sort(key=lambda x: (x[0], x[1]), reverse=True)
     ranked = ranked[: n * 2]
     os.makedirs(folder, exist_ok=True)
@@ -463,6 +468,9 @@ def search_query(slide, topic):
                 break
     if not subject:
         return ""
+    phrase = _phrase_topic(topic)
+    if phrase:
+        return f'{subject} "{phrase}"'
     extra = [w for w in top if w.lower() not in subject.lower()]
     return " ".join([subject] + extra[:2])
 
@@ -481,6 +489,8 @@ def relevance(hit, query, topic=""):
     about = " ".join(str(hit.get(k) or "") for k in ("about", "title", "caption"))
     have = {_stem(w) for w in re.findall(r"[A-Za-z]{3,}", about)}
     tw = {_stem(w) for w in _terms(topic)}
+    if _phrase_topic(topic) and not on_topic(hit, topic):
+        tw = set()
     q = [_stem(w) for w in re.findall(r"[A-Za-z]{3,}", query or "") if w.lower() not in STOP]
     subj = [w for w in q if w not in tw] or q
     hit_subj = sum(1 for w in subj if w in have)
@@ -495,9 +505,74 @@ rise fall life career legacy debate drama case trial explained documentary every
 overview biography profile timeline secret secrets mystery real untold inside world""".split())
 
 
+# everyday words: a picture that shares only one of these with the topic is not about the topic
+# ("Home Alone" must not match "soldiers coming home"; "Breaking Bad" must not match any "bad")
+COMMON = set("""home alone house life love night day world war man men woman women girl boy family friends friend
+time king queen game games star stars wars city town country land water fire ice blue red black white green gold
+dark light good bad big little small long short high low last first new old young dead live living lost found
+end story return back away down under over up out heart mind dream dreams road street school office park garden
+show movie film song music book books part club party lady gentleman mother father brother sister son daughter
+baby kid kids dog cat bird fish horse beast monster ghost night nights morning summer winter spring fall season
+breaking stranger strangers things thing walking running fast furious mission impossible toy story home free
+office space station beauty sleeping sleep frozen inside outside true false crown throne rings ring lord lords
+power powers wild west east north south hunger games office the friends sopranos wire lost office shining jaws
+alien aliens matrix titanic rocky gladiator godfather avatar""".split())
+
+
+def _phrase_topic(topic):
+    """The topic as a phrase that must appear whole, when every word of it is an everyday word
+    ("home alone", "breaking bad", "toy story"); '' otherwise."""
+    allw = re.findall(r"[a-z0-9']+", (topic or "").lower())
+    words = [w for w in allw if w not in GENERIC_TOPIC] or allw
+    if len(words) < 2 <= len(allw):
+        words = allw  # "Toy Story": the whole title, filler words and all
+    words = [w for w in words
+             if w not in ("the", "a", "an", "of", "and", "in", "explained", "movie",
+                                                     "film", "show", "series")]
+    if len(words) >= 2 and all(w in COMMON or w in ABSTRACT or w in STOP or w in _SHORT or len(w) <= 3
+                               for w in words):
+        return " ".join(words)
+    return ""
+
+
 def topic_anchor(topic):
-    """The words a picture must be about for this video (the names and things in the topic), as stems."""
-    return {_stem(w) for w in _terms(topic) if w.lower() not in GENERIC_TOPIC}
+    """The words a picture must be about for this video (the names and things in the topic), as stems.
+    Everyday words only count when the topic has nothing rarer."""
+    words = [w.lower() for w in _terms(topic) if w.lower() not in GENERIC_TOPIC]
+    rare = [w for w in words if w not in COMMON]
+    return {_stem(w) for w in (rare or words)}
+
+
+def _flat(text):
+    return " " + " ".join(re.findall(r"[a-z0-9]+", (text or "").lower())) + " "
+
+
+def on_topic(hit, topic):
+    """Is the picture about this video's topic? A title made of everyday words must appear as a whole phrase."""
+    about = " ".join(str(hit.get(x) or "") for x in ("about", "title", "caption"))
+    phrase = _phrase_topic(topic)
+    if phrase:
+        return f" {' '.join(re.findall(r'[a-z0-9]+', phrase))} " in _flat(about)
+    anchor = topic_anchor(topic)
+    if not anchor:
+        return True
+    return bool(anchor & {_stem(w) for w in re.findall(r"[A-Za-z]{3,}", about)})
+
+
+# grim pictures never turn up in a video that isn't about them
+GRIM = re.compile(r"\b(war|wartime|battle|battlefield|soldiers?|troops?|army|armies|military|infantry|wehrmacht|"
+                  r"nazis?|corpses?|bod(y|ies) of|dead bodies|killed|casualt\w*|massacre|genocide|holocaust|"
+                  r"concentration camp|execution|executed|wounded|war crimes?|bomb(ing|ed|s)?|air raid|ruins of|"
+                  r"refugees?|prisoners? of war|pows?|gallows|lynch\w*|funeral|cemetery|graves?|morgue|"
+                  r"riot|riots|gunfire|shot dead|weapons?|rifles?|tanks? (crew|battalion)|propaganda)\b", re.I)
+
+
+def grim_ok(hit, query, topic, context=""):
+    about = " ".join(str(hit.get(x) or "") for x in ("about", "title", "caption"))
+    found = {m.group(0).lower() for m in GRIM.finditer(about)}
+    if not found:
+        return True
+    return bool(GRIM.search(f"{query} {topic} {context}"))
 
 
 def relevant(hits, query, topic="", strict=False):
@@ -505,19 +580,21 @@ def relevant(hits, query, topic="", strict=False):
     A picture must also be about the video's topic (mention one of its names or things), unless it matches
     every word of a search of two or more words: one shared everyday word ('platform', 'crew') never decides.
     strict (the extra sources, which aren't checked by Wikipedia editors): every search word must match."""
-    anchor = topic_anchor(topic)
+    anchor = topic_anchor(topic) | {_stem(w) for w in _phrase_topic(topic).split()}
     qwords = [w for w in re.findall(r"[A-Za-z]{3,}", query or "") if w.lower() not in STOP]
     subj = [w for w in {_stem(w) for w in qwords} if w not in anchor]
+    rare_subj = [w for w in subj if w not in {_stem(c) for c in COMMON}]
     out = []
     for k, h in enumerate(hits):
         sc = relevance(h, query, topic)
-        if sc <= 0:
+        if sc <= 0 or not grim_ok(h, query, topic):
             continue
         about = " ".join(str(h.get(x) or "") for x in ("about", "title", "caption"))
         have = {_stem(w) for w in re.findall(r"[A-Za-z]{3,}", about)}
-        on_topic = bool(anchor & have) if anchor else True
         full = bool(subj) and all(w in have for w in subj)
-        if not on_topic and not (full and len(subj) >= 2):
+        # off the topic is only fine for a picture that matches every word of a specific search
+        # ("Winnetka house" for Home Alone), never one made of everyday words
+        if not on_topic(h, topic) and not (full and len(subj) >= 2 and rare_subj):
             continue
         need = 0.99 if strict or len(qwords) <= 1 else 0.5
         if sc >= need or (strict and full):
