@@ -47,7 +47,7 @@ DEFAULTS = {
     "review_pictures": True,   # show every real picture before rendering: keep / swap / pick another / remove
     "photo_captions": True,    # a short caption saying what each picture shows
     "src_nasa": True, "src_openverse": True, "src_smithsonian": True, "src_met": True, "si_api_key": "",
-    "src_pexels": True, "src_pixabay": True, "src_loc": True, "src_artic": True, "src_cleveland": True,
+    "src_wikidata": True, "src_pexels": True, "src_pixabay": True, "src_loc": True, "src_artic": True, "src_cleveland": True,
     "pexels_key": "", "pixabay_key": "",   # free keys: pexels.com/api, pixabay.com/api/docs
     "models_online": False,    # search poly.pizza for objects the kit and your models3d folder don't have
     "polypizza_key": "", "models_allow_ccby": False,
@@ -1060,6 +1060,24 @@ def add_pictures(project, slides, s, out_dir, credits, log=print, check=None):
         if path:
             put(sl, q, path, credit, page, commons.LAST_CAPTION.get(q, ""))
             n += 1
+    if s.get("src_wikidata", True):
+        # movies, shows, games, books, bands, famous people: the cast, people and places linked to the topic
+        from . import popculture
+        try:
+            pool = popculture.hits(topic)
+            done = {(sl.get("photo") or {}).get("_page") for sl in slides}
+            pool = [h for h in pool if h["page"] not in done]
+            placed = popculture.place(slides, pool, commons.slide_busy)
+            for i, img in placed:
+                path = commons.download(img, folder)
+                if path:
+                    put(slides[i], img["name"] or img["file"], path, img["credit"], img["page"], img["caption"])
+                    n += 1
+            if pool:
+                log(f"  Wikidata: {len(pool)} free picture(s) of people and places linked to the topic, "
+                    f"{len(placed)} placed by name")
+        except Exception as e:
+            log(f"  Wikidata pictures skipped ({e.__class__.__name__})")
     if s.get("wiki_images", True):
         lang = {"Spanish": "es", "French": "fr", "Italian": "it", "Portuguese": "pt", "German": "de", "Dutch": "nl",
                 "Polish": "pl", "Russian": "ru", "Turkish": "tr", "Chinese": "zh", "Hindi": "hi"}.get(

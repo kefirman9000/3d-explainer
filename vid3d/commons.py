@@ -231,6 +231,9 @@ def choices(query, folder, topic="", n=8, log=print, skip=(), cancel=None, progr
     skip = set(x for x in skip or () if x)
     say("Searching Wikimedia Commons" + "".join(", " + imagesources.NAMES[k] for k in imagesources.enabled()) + "…")
     jobs = {"Wikimedia Commons": lambda: search(query, limit=20)}
+    if topic and imagesources.ENABLED.get("wikidata", True):
+        from . import popculture
+        jobs[popculture.NAME] = lambda: popculture.hits(topic)
     for k in imagesources.enabled():
         jobs[imagesources.NAMES[k]] = (lambda k=k: imagesources.SEARCH[k](query))
     hits = []
@@ -368,6 +371,39 @@ def article_images(title, lang="en", limit=40):
                         "credit": credit_line(meta, lic), "words": f"{name} {desc}", "w": w, "h": h,
                         "caption": caption_from(meta, f),
                         "lead": f == lead})
+    return out
+
+
+def file_infos(files, min_w=800, min_h=450):
+    """{file name: picture info} for Commons files that are free for monetized videos and fit a 16:9 screen.
+    Info: {title, url, page, credit, license, caption, about, words, w, h}."""
+    out = {}
+    files = [f for f in files if re.search(r"\.(jpe?g|png)$", f, re.I) and not SKIP_NAME.search(f)]
+    for i in range(0, len(files), 20):
+        batch = files[i:i + 20]
+        r = requests.get(API, headers=UA, timeout=30, params={
+            "action": "query", "titles": "|".join("File:" + f for f in batch), "prop": "imageinfo",
+            "iiprop": "url|size|mime|extmetadata", "iiurlwidth": 1600, "format": "json", "formatversion": 2})
+        r.raise_for_status()
+        info = {p.get("title", "")[5:].replace(" ", "_"): p for p in r.json().get("query", {}).get("pages", [])}
+        for f in batch:
+            p = info.get(f.replace(" ", "_"))
+            if not p or p.get("missing") or not p.get("imageinfo"):
+                continue
+            ii = p["imageinfo"][0]
+            meta = ii.get("extmetadata") or {}
+            lic = _strip((meta.get("LicenseShortName") or {}).get("value", ""))
+            w, h = ii.get("width") or 0, ii.get("height") or 0
+            if ii.get("mime") not in ("image/jpeg", "image/png") or not license_ok(lic, meta):
+                continue
+            if w < min_w or h < min_h or not (0.62 <= w / max(1, h) <= 2.4):
+                continue
+            desc = _strip((meta.get("ImageDescription") or {}).get("value", ""))[:300]
+            name = re.sub(r"\.(jpe?g|png)$", "", f, flags=re.I).replace("_", " ")
+            about = " ".join([name, desc, _strip((meta.get("Categories") or {}).get("value", ""))[:300]])
+            out[f] = {"title": "File:" + f, "url": ii.get("thumburl") or ii.get("url"),
+                      "page": ii.get("descriptionurl", ""), "credit": credit_line(meta, lic), "license": lic,
+                      "caption": caption_from(meta, f), "about": about, "words": f"{name} {desc}", "w": w, "h": h}
     return out
 
 

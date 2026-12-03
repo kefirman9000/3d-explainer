@@ -66,6 +66,7 @@ def configure(s):
     """Take the source switches and keys from the settings."""
     global SI_KEY, PEXELS_KEY, PIXABAY_KEY
     ENABLED.update({k: bool(s.get("src_" + k, True)) for k in ORDER})
+    ENABLED["wikidata"] = bool(s.get("src_wikidata", True))
     SI_KEY = str(s.get("si_api_key", "") or "")
     PEXELS_KEY = str(s.get("pexels_key", "") or "")
     PIXABAY_KEY = str(s.get("pixabay_key", "") or "")

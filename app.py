@@ -182,7 +182,7 @@ class App(tk.Tk):
             self.v[key] = sv(value=str(s.get(key, "")))
         for key in ("burn_subtitles", "make_thumbnail", "make_shorts", "camera_cuts", "wiki_images",
                     "credits_on_screen", "photo_people", "photo_allow_sa", "src_nasa", "src_openverse", "src_met",
-                    "src_pexels", "src_pixabay", "src_loc", "src_artic", "src_cleveland",
+                    "src_pexels", "src_pixabay", "src_loc", "src_wikidata", "src_artic", "src_cleveland",
                     "src_smithsonian", "models_online", "models_allow_ccby", "review_pictures", "photo_captions", "smart_reading", "smart_pacing",
                     "emphasis", "check_updates_on_start", "duck_music", "depth_of_field", "variety", "motion_blur",
                     "review_scenes", "talk_sync", "mood_lighting", "kinetic_3d", "clean_up"):
@@ -1126,7 +1126,8 @@ class App(tk.Tk):
         ttk.Label(pc, text="Searched: Wikimedia Commons, then").grid(row=8, column=0, sticky="w")
         src = ttk.Frame(pc)
         src.grid(row=8, column=1, sticky="w", padx=6)
-        for n, (key, text) in enumerate((("src_openverse", "Openverse"), ("src_pexels", "Pexels"),
+        for n, (key, text) in enumerate((("src_wikidata", "Movies/TV/music/games (Wikidata)"),
+                                         ("src_openverse", "Openverse"), ("src_pexels", "Pexels"),
                                          ("src_pixabay", "Pixabay"), ("src_nasa", "NASA"),
                                          ("src_loc", "Library of Congress"), ("src_smithsonian", "Smithsonian"),
                                          ("src_met", "The Met"), ("src_artic", "Art Inst. Chicago"),
