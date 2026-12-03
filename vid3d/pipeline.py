@@ -303,12 +303,27 @@ def render_segment(job):
     return out
 
 
+def _kb_ease(k):
+    """Progress 0..1 (a little past 1 is fine) -> eased progress: starts gently, never stops dead, so the
+    motion is soft at the cut-in and keeps gliding into the next slide."""
+    k = max(0.0, k)
+    if k >= 1.0:
+        return 1.0 + 0.55 * (k - 1.0)   # the same speed it ended with
+    s = k * k * (3 - 2 * k)               # smoothstep
+    return 0.45 * k + 0.55 * s
+
+
 def _kb_prep(path, job, W, H, phase=0):
-    """f(k) -> the picture at progress k (0..1, a little past 1 is fine): a slow push-in, fitted (blurred or
-    black edges) or filling the frame. `phase` alternates the drift so photos in a row don't all move alike."""
+    """f(k) -> the picture at progress k (0..1, a little past 1 is fine): a slow, smooth push-in (or pull-out
+    on every other photo), fitted (blurred or black edges) or filling the frame. Everything is placed with
+    sub-pixel precision (no 1-pixel steps or size wobble), the zoom is exponential (the same speed all the way)
+    and eased in. `phase` alternates the direction so photos in a row don't all move alike."""
     from PIL import ImageFilter
     src = Image.open(path).convert("RGB")
     sw, sh = src.size
+    zoom_in = phase % 2 == 0
+    side = 1 if phase % 4 in (0, 3) else -1
+    BIC = Image.BICUBIC
     if job.get("fit"):
         cover = max(W / sw, H / sh)
         bg = src.resize((max(1, int(sw * cover / 10)), max(1, int(sh * cover / 10))), Image.BILINEAR)
@@ -317,44 +332,67 @@ def _kb_prep(path, job, W, H, phase=0):
         bx, by = (bg.width - W) // 2, (bg.height - H) // 2
         bg = bg.crop((bx, by, bx + W, by + H))
         bg = Image.blend(bg, Image.new("RGB", bg.size, (18, 20, 28)), 0.45)
-        if job.get("fit") == "black":   # plain black around the picture
+        black = job.get("fit") == "black"
+        if black:   # plain black around the picture
             bg = Image.new("RGB", (W, H), (0, 0, 0))
         margin = 0.9 if H <= W else 0.94
         fit = min(W * margin / sw, H * margin / sh)
-        big = src.resize((max(1, int(sw * fit * 1.06)), max(1, int(sh * fit * 1.06))), Image.LANCZOS)
-        shadow = Image.new("L", (W, H), 0)
+        OVER = 1.12  # the card is made a bit bigger than it's ever shown, so it's always scaled down (sharp)
+        cw, ch = max(1, round(sw * fit * OVER)), max(1, round(sh * fit * OVER))
+        card = src.resize((cw, ch), Image.LANCZOS).convert("RGBA").convert("RGBa")
+        pad = 40
+        sh_card = None
+        if not black:   # a soft shadow lifts the picture off the blurred copy (made once, moved with the photo)
+            m = Image.new("L", (cw + 2 * pad, ch + 2 * pad), 0)
+            ImageDraw.Draw(m).rectangle([pad, pad, pad + cw, pad + ch], fill=150)
+            m = m.filter(ImageFilter.GaussianBlur(14 * OVER))
+            sh_card = Image.new("RGBA", m.size, (0, 0, 0, 0))
+            sh_card.putalpha(m)
+            sh_card = sh_card.convert("RGBa")
+        z0, z1 = (1.0, 1.05) if zoom_in else (1.05, 1.0)
+
+        def place(img, s, dx, dy):
+            """img (premultiplied) scaled by s, its centre at the frame centre + (dx, dy), sub-pixel exact."""
+            iw, ih = img.size
+            a, e = 1.0 / s, 1.0 / s
+            c = iw / 2 - (W / 2 + dx) / s
+            f_ = ih / 2 - (H / 2 + dy) / s
+            out = img.transform((W, H), Image.AFFINE, (a, 0, c, 0, e, f_), resample=BIC)
+            return out.convert("RGBA")
 
         def f(k):
-            z = (1.0 + 0.05 * min(k, 1.15)) / 1.06 if phase % 2 == 0 else (1.05 - 0.05 * min(k, 1.0)) / 1.06
-            fw, fh = max(1, int(big.width * z)), max(1, int(big.height * z))
-            fg = big.resize((fw, fh), Image.BILINEAR)
-            x, y = (W - fw) // 2, (H - fh) // 2
+            e = _kb_ease(min(k, 1.15))
+            z = z0 * (z1 / z0) ** e
+            s = z / OVER
             img = bg.copy()
-            if job.get("fit") != "black":   # a soft shadow lifts the picture off the blurred copy
-                d = ImageDraw.Draw(shadow)
-                d.rectangle([0, 0, W, H], fill=0)
-                d.rectangle([x + 6, y + 10, x + fw + 6, y + fh + 10], fill=150)
-                img.paste((0, 0, 0), (0, 0, W, H), shadow.filter(ImageFilter.GaussianBlur(14)))
-            img.paste(fg, (x, y))
+            if sh_card is not None:
+                sh = place(sh_card, s, 6 * z, 10 * z)
+                img.paste(sh, (0, 0), sh)
+            fg = place(card, s, 0.0, 0.0)
+            img.paste(fg, (0, 0), fg)
             return img
         return f
-    scale = max(W / sw, H / sh) * 1.15
-    big = src.resize((int(sw * scale), int(sh * scale)), Image.LANCZOS)
+    # fill the frame: a crop window that glides and zooms over a sharper, bigger copy of the photo
+    cover = max(W / sw, H / sh)
+    over = 1.25                              # detail headroom: the visible part is never upscaled much
+    big = src.resize((max(W, round(sw * cover * over)), max(H, round(sh * cover * over))), Image.LANCZOS)
     bw, bh = big.size
-    side = 1 if phase % 2 == 0 else -1
+    k_scale = bw / (sw * cover)               # big pixels per 'cover' pixel
+    cov_w, cov_h = sw * cover, sh * cover     # the photo just covering the frame, in frame pixels
+    ZMAX = 1.12
+    z0, z1 = (1.0, ZMAX) if zoom_in else (ZMAX, 1.0)
 
     def f(k):
-        k = min(k, 1.15)
-        z = 1.0 + 0.12 * k
-        cw = W * 1.0 / z * (bw / (W * 1.15)) if bw / W < bh / H else bw / 1.15 / z
-        ch = cw * H / W
-        if ch > bh:
-            ch = bh / z
-            cw = ch * W / H
-        x0 = (bw - cw) / 2 + (bw - cw) * 0.2 * (k - 0.5) * side
-        y0 = (bh - ch) / 2
-        x0 = max(0.0, min(bw - cw, x0))
-        return big.crop((int(x0), int(y0), int(x0 + cw), int(y0 + ch))).resize((W, H), Image.BILINEAR)
+        e = _kb_ease(min(k, 1.15))
+        z = z0 * (z1 / z0) ** e
+        vw, vh = W / z, H / z                 # the visible window, in cover pixels
+        free_x, free_y = max(0.0, cov_w - vw), max(0.0, cov_h - vh)
+        cx = cov_w / 2 + side * (e - 0.5) * 0.7 * free_x
+        cy = cov_h / 2 - (e - 0.5) * 0.35 * free_y   # a gentle rise
+        cx = min(max(cx, vw / 2), cov_w - vw / 2)
+        cy = min(max(cy, vh / 2), cov_h - vh / 2)
+        box = ((cx - vw / 2) * k_scale, (cy - vh / 2) * k_scale, (cx + vw / 2) * k_scale, (cy + vh / 2) * k_scale)
+        return big.resize((W, H), BIC, box=box)
     return f
 
 
