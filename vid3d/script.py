@@ -561,7 +561,84 @@ closing thought. Points must be factual and specific; no filler."""
             "sections": secs, "thumbnail_text": str(data.get("thumbnail_text", ""))[:40], "tags": tags[:15]}
 
 
+# The writer works in small pieces so no reply gets long enough to be cut off: the words first, about
+# PART_WORDS at a time (no 3D catalogue in those requests), then the 3D scenes, SCENE_BATCH slides at a time.
+PART_WORDS = 200
+SCENE_BATCH = 3
+
+
+def narration_rules(min_w=25, max_w=60):
+    return f"""Each slide:
+- "narration": what the narrator says ({min_w}-{max_w} words, 1-3 sentences). Spoken, natural, no stage directions,
+  no emojis, numbers written as they are spoken.
+- "caption": short on-screen headline (max 7 words).
+- "photo_query": a short search for a REAL photo that fits this slide (a real place, object, animal, event,
+  artwork or famous person, e.g. "Saturn V launch", "Colosseum Rome"), or "" when a photo wouldn't help. Use it on
+  about one slide in three, never for abstract ideas."""
+
+
+def _split_points(points, parts):
+    """Share a section's key points out over its parts, in order."""
+    points = [str(p) for p in points or []]
+    if parts <= 1 or not points:
+        return [points] * max(1, parts)
+    out = [[] for _ in range(parts)]
+    for k, p in enumerate(points):
+        out[min(parts - 1, k * parts // len(points))].append(p)
+    return out
+
+
+def _write_part(llm, outline, idx, words, tone, prev_tail, part, parts, points, log, cancel, src_block, language):
+    """One small request: the narration and captions of a few slides (no scenes)."""
+    sec = outline["sections"][idx]
+    n_slides = max(1, round(words / 40))
+    others = "; ".join(f"{i + 1}. {s['title']}" for i, s in enumerate(outline["sections"]))
+    last_sec = idx == len(outline["sections"]) - 1
+    first = idx == 0 and part == 0
+    end_of_video = last_sec and part == parts - 1
+    where = (f"This is part {part + 1} of {parts} of this section." if parts > 1 else "")
+    user = f"""Video title: {outline['title']}
+All sections: {others}
+Section {idx + 1}: "{sec['title']}" — {sec.get('summary', '')}
+{where}
+Cover in this part: {json.dumps(points)}
+Tone: {tone}
+Write about {words} words of narration split into about {n_slides} slide(s).
+{('The narration so far ended with: "' + prev_tail + '". Continue smoothly; do not repeat it or re-introduce the video.') if prev_tail else 'This is the very start: open with a strong hook (a surprising fact or a vivid moment).'}
+{'This is the end of the video: finish with a short closing thought. No "thanks for watching", no like/subscribe.' if end_of_video else 'Do not wrap up yet.'}
+{FILLER_RULE}
+{src_block}{lang_rule(language)}
+{narration_rules()}
+
+Return JSON: {{"slides": [{{"narration": "...", "caption": "...", "photo_query": ""}}, ...]}}"""
+    best = []
+    for attempt in range(2):
+        try:
+            data = llm.chat_json("You write narration for animated explainer videos. Reply with JSON only.", user,
+                                 log=log, cancel=cancel, num_ctx=ctx_for(user, words * 1.6))
+        except OllamaError as e:
+            if "Cancelled" in str(e) or "Can't reach" in str(e):
+                raise
+            log(f"  section {idx + 1}{f' part {part + 1}' if parts > 1 else ''}: {e}")
+            data = None
+        out = [clean_slide(dict(x, scene=None) if isinstance(x, dict) else x, sec["title"], k)
+               for k, x in enumerate(find_slides(data))]
+        out = [x for x in out if x]
+        got = sum(word_count(x["narration"]) for x in out)
+        if got > sum(word_count(x["narration"]) for x in best):
+            best = out
+        if got >= words * 0.6 or attempt == 1:
+            break
+        log(f"  only {got} of ~{words} words, asking for more detail")
+        user += (f"\n\nYour previous attempt had only {got} words. Write about {words} words across about "
+                 f"{n_slides} slide(s), with concrete facts and examples.")
+    if first and best:
+        best[0]["_title_ok"] = True
+    return best
+
+
 def write_section(llm, outline, idx, words, tone, prev_tail, log=print, cancel=None, source=None, language=""):
+    """A section's slides: the words in parts of about PART_WORDS, then the scenes a few slides at a time."""
     sec = outline["sections"][idx]
     src_block = ""
     if source:
@@ -570,76 +647,94 @@ def write_section(llm, outline, idx, words, tone, prev_tail, log=print, cancel=N
         if txt:
             src_block = ("\nSource material for this section (stick to these facts; explain them in your own words, "
                          f"do not mention 'the article'):\n<<<\n{txt}\n>>>\n")
-    n_slides = max(2, round(words / 40))
-    others = "; ".join(f"{i + 1}. {s['title']}" for i, s in enumerate(outline["sections"]))
-    last = idx == len(outline["sections"]) - 1
-    user = f"""Video title: {outline['title']}
-All sections: {others}
-Write section {idx + 1}: "{sec['title']}" — {sec.get('summary', '')}
-Key points: {json.dumps(sec.get('key_points', []))}
-Tone: {tone}
-Target: about {words} words of narration split into about {n_slides} slides.
-{('The previous slide ended with: "' + prev_tail + '". Continue smoothly; do not repeat it or re-introduce the video.') if prev_tail else 'This is the very start: open with a strong hook (a surprising fact or a vivid moment). The first slide may use a "title" scene.'}
-{'This is the last section: end with a short closing thought. No "thanks for watching", no like/subscribe.' if last else 'Do not wrap up the whole video yet.'}
-{FILLER_RULE}
-{src_block}{lang_rule(language)}
-{slide_rules()}
-
-Return JSON: {{"slides": [{{"narration": "...", "caption": "...", "scene": {{...}}, "image_prompt": "...",
-"photo_query": "", "needs_real_image": false}}, ...]}}"""
-    best = []
-    for attempt in range(2):
-        try:
-            data = llm.chat_json("You write narration and 3D scene plans for animated explainer videos. Reply with "
-                                 "JSON only.", user, log=log, cancel=cancel, num_ctx=ctx_for(user, words))
-        except OllamaError as e:
-            if "Cancelled" in str(e) or "Can't reach" in str(e):
-                raise
-            log(f"  section {idx + 1}: {e}")
-            data = None
-        out = [clean_slide(s, sec["title"], k) for k, s in enumerate(find_slides(data))]
-        out = [s for s in out if s]
-        got = sum(word_count(s["narration"]) for s in out)
-        if got > sum(word_count(s["narration"]) for s in best):
-            best = out
-        if got >= words * 0.6 or attempt == 1:
-            break
-        log(f"  only {got} of ~{words} words, asking for more detail")
-        user += (f"\n\nYour previous attempt had only {got} words. Write the FULL section: about {words} words "
-                 f"across about {n_slides} slides, with concrete facts and examples.")
-    return best
-
-
-def scenes_for_narrations(llm, narrations, title, log=print, cancel=None, batch=6):
-    """Pick a 3D scene for lines that are already written (your own script, or a fallback)."""
-    out = []
-    for b in range(0, len(narrations), batch):
+    parts = max(1, round(words / PART_WORDS))
+    shares = [words // parts + (1 if k < words % parts else 0) for k in range(parts)]
+    points = _split_points(sec.get("key_points", []), parts)
+    slides, tail = [], prev_tail
+    for k in range(parts):
         if cancel and cancel():
             raise OllamaError("Cancelled")
-        chunk = narrations[b:b + batch]
-        numbered = "\n".join(f"{i + 1}. {t}" for i, t in enumerate(chunk))
+        if parts > 1:
+            log(f"  part {k + 1}/{parts}")
+        got = _write_part(llm, outline, idx, shares[k], tone, tail, k, parts, points[k], log, cancel, src_block,
+                          language)
+        slides += got
+        if got:
+            tail = got[-1]["narration"][-200:]
+    if slides:
+        add_scenes(llm, slides, outline["title"], log, cancel)
+    return slides
+
+
+def add_scenes(llm, slides, title, log=print, cancel=None, batch=None):
+    """Give slides (already written) their 3D scenes, a few at a time; the words stay exactly as they are. A slide
+    the writer gives no usable scene keeps the scene picked from its own words."""
+    batch = batch or SCENE_BATCH
+    for b in range(0, len(slides), batch):
+        if cancel and cancel():
+            raise OllamaError("Cancelled")
+        chunk = slides[b:b + batch]
+        numbered = "\n".join(f"{i + 1}. [{s.get('caption', '')}] {s['narration']}" for i, s in enumerate(chunk))
+        title_ok = any(s.get("_title_ok") for s in chunk)
+        need_cap = any(not s.get("caption") for s in chunk)
         user = f"""Video: {title}
-For each numbered narration line below, design the 3D scene and a short caption. Keep the narration EXACTLY.
+Design the 3D scene for each numbered slide below (its caption in [brackets], then what the narrator says).
 {numbered}
+{'Slide 1 opens the video and may use a "title" scene.' if title_ok else ''}
+For each slide also give "image_prompt": one sentence describing a realistic picture of that moment, and
+"needs_real_image": true only if the 3D kit truly cannot show it (a specific famous face, painting or landmark).
 
 {catalogue()}
 
-Return JSON: {{"slides": [{{"narration": "the line, unchanged", "caption": "max 7 words", "scene": {{...}},
-"image_prompt": "..."}}, ...]}} with exactly {len(chunk)} slides in the same order."""
+Return JSON: {{"scenes": [{{"scene": {{...}}, "image_prompt": "...", "needs_real_image": false{', "caption": "max 7 words"' if need_cap else ''}}}, ...]}}
+with exactly {len(chunk)} items, in the same order as the slides."""
         try:
             data = llm.chat_json("You design 3D scenes for explainer videos. Reply with JSON only.", user, log=log,
-                                 cancel=cancel, num_ctx=ctx_for(user, 60 * len(chunk)))
-            got = find_slides(data)
+                                 cancel=cancel, num_ctx=ctx_for(user, 160 * len(chunk)))
         except OllamaError as e:
-            if "Cancelled" in str(e):
+            if "Cancelled" in str(e) or "Can't reach" in str(e):
                 raise
-            got = []
-        for i, line in enumerate(chunk):
-            s = got[i] if i < len(got) and isinstance(got[i], dict) else {}
-            s = dict(s, narration=line)
-            out.append(clean_slide(s, "", b + i))
-        log(f"  scenes {min(len(narrations), b + batch)}/{len(narrations)}")
-    return [s for s in out if s]
+            log(f"  scenes {b + 1}-{b + len(chunk)}: {e} (using scenes from the words)")
+            data = None
+        got = _scene_items(data)
+        for i, sl in enumerate(chunk):
+            it = got[i] if i < len(got) else {}
+            sc = it.get("scene") if isinstance(it.get("scene"), dict) else (it if it.get("type") else None)
+            if sc:
+                sl["scene"] = clean_scene(sc, sl["narration"], b + i)
+            if it.get("image_prompt"):
+                sl["image_prompt"] = str(it["image_prompt"])[:300]
+            if it.get("needs_real_image") is True:
+                sl["visual"] = "comfy"
+            if not sl.get("caption") and isinstance(it.get("caption"), str) and it["caption"].strip():
+                sl["caption"] = " ".join(it["caption"].split()[:8])
+            sl.pop("_title_ok", None)
+    return slides
+
+
+def _scene_items(data):
+    """The list of scene items in whatever shape the writer used."""
+    if isinstance(data, list):
+        return [x if isinstance(x, dict) else {} for x in data]
+    if isinstance(data, dict):
+        for k in ("scenes", "slides", "items", "results"):
+            if isinstance(data.get(k), list):
+                return [x if isinstance(x, dict) else {} for x in data[k]]
+        if isinstance(data.get("scene"), dict):
+            return [data]
+    return []
+
+
+def scenes_for_narrations(llm, narrations, title, log=print, cancel=None, batch=None):
+    """Pick a 3D scene for lines that are already written (your own script, or a fallback)."""
+    slides = [x for x in (clean_slide({"narration": t}, "", i) for i, t in enumerate(narrations)) if x]
+    add_scenes(llm, slides, title, log, cancel, batch)
+    for s in slides:   # your own script has no captions yet: a short one from the scene or the words
+        if not s.get("caption"):
+            words = re.findall(r"[\w'’-]+", s["narration"])
+            s["caption"] = " ".join(words[:5])
+    log(f"  scenes {len(slides)}/{len(slides)}")
+    return slides
 
 
 def split_text(text, target=40, max_words=65):
@@ -779,16 +874,19 @@ Slide 1 is the hook: a surprising fact or question in the first 3 seconds. One c
 payoff at the end. Tone: {tone}.
 {FILLER_RULE}
 {src_block}{lang_rule(language)}
-{slide_rules(12, 25)}
+{narration_rules(12, 25)}
 
 Return JSON: {{"title": "Short title with #shorts", "description": "1-2 sentences", "tags": ["..."],
-"slides": [{{"narration": "...", "caption": "...", "scene": {{...}}, "image_prompt": "..."}}]}}"""
+"slides": [{{"narration": "...", "caption": "...", "photo_query": ""}}]}}"""
     data = llm.chat_json("You write viral but accurate YouTube Shorts with 3D animation. Reply with JSON only.", user,
-                         log=log, cancel=cancel, num_ctx=ctx_for(user, words))
-    slides = [clean_slide(s, "Short", i) for i, s in enumerate(find_slides(data))]
+                         log=log, cancel=cancel, num_ctx=ctx_for(user, words * 1.6))
+    slides = [clean_slide(dict(s, scene=None) if isinstance(s, dict) else s, "Short", i)
+              for i, s in enumerate(find_slides(data))]
     slides = [s for s in slides if s]
     if not slides:
         raise OllamaError("The AI writer didn't return a usable Short. Try again or pick a bigger model.")
+    slides[0]["_title_ok"] = True
+    add_scenes(llm, slides, str(data.get("title") or topic) if isinstance(data, dict) else topic, log, cancel)
     for s in slides:
         s["narration"] = strip_filler(s["narration"])
     finish(slides)
