@@ -993,6 +993,162 @@ def m_sword_free_placeholder(t=0, color=None):  # not offered: keep the library 
     return m_star(t, color)
 
 
+
+# ---------------------------------------------------------------- Christmas
+XMAS_COLORS = ["#e63946", "#ffd166", "#4cc9f0", "#f72585", "#80ed99", "#ffffff"]
+
+
+def m_christmas_tree(t=0, color=None):
+    """A decorated Christmas tree: ornaments, twinkling lights, a gold star on top."""
+    c = _c(color, "#2d6a4f")
+    out = [cylinder(0.14, 0.45, 10, "#7f4f24")]
+    tiers = ((0.35, 0.85), (0.85, 0.68), (1.3, 0.5), (1.7, 0.32))
+    for i, (y, r) in enumerate(tiers):
+        out.append(cone(r, 0.75, 14, mix(c, "#fff", 0.05 * i)).moved((0, y, 0)))
+    k = 0
+    for i, (y, r) in enumerate(tiers):
+        n = 7 - i
+        for j in range(n):
+            a = 2 * math.pi * (j + 0.5 * i) / n
+            rr = r * 0.78
+            col = XMAS_COLORS[k % len(XMAS_COLORS)]
+            on = math.sin(t * 3 + k * 1.7) > -0.2
+            out.append(ico_sphere(0.075, 1, col, shine=1.0, emissive=on).moved(
+                (rr * math.cos(a), y + 0.12, rr * math.sin(a))))
+            k += 1
+    out.append(extrude(star_poly(), 0.12, "#ffd166", shine=0.9, emissive=True).moved((0, 0, 0), (0, 0, 0), 0.3)
+               .moved((0, 2.52, 0)))
+    return out
+
+
+def m_present(t=0, color=None):
+    """A wrapped gift box with a ribbon and bow."""
+    c = _c(color, "#e63946")
+    rib = "#ffd166" if c.lower() != "#ffd166" else "#e63946"
+    out = [rounded_box(0.6, 0.45, 0.6, 0.03, 2, c, shine=0.6).moved((0, 0.225, 0)),
+           box(0.62, 0.47, 0.1, rib), box(0.1, 0.47, 0.62, rib)]
+    out.append(torus(0.09, 0.03, 12, 6, rib).moved((0, 0, 0), (90, 0, 35)).moved((-0.07, 0.5, 0)))
+    out.append(torus(0.09, 0.03, 12, 6, rib).moved((0, 0, 0), (90, 0, -35)).moved((0.07, 0.5, 0)))
+    return out
+
+
+def m_presents(t=0, color=None):
+    out = []
+    for (x, z, s, c) in ((-0.45, 0.1, 1.0, "#e63946"), (0.35, -0.1, 0.8, "#4cc9f0"), (0.05, 0.45, 0.65, "#80ed99"),
+                         (0.5, 0.45, 0.55, "#ffd166")):
+        out += M(m_present(t, c), (x, 0, z), (0, 20 * x, 0), s)
+    return out
+
+
+def m_snowman(t=0, color=None):
+    out = [ico_sphere(0.5, 2, "#f8f9fa").moved((0, 0.45, 0)), ico_sphere(0.36, 2, "#f8f9fa").moved((0, 1.12, 0)),
+           ico_sphere(0.25, 2, "#f8f9fa").moved((0, 1.6, 0))]
+    out.append(cone(0.05, 0.3, 8, "#fb8500").moved((0, 0, 0), (90, 0, 0)).moved((0, 1.6, 0.25)))
+    for x in (-0.08, 0.08):
+        out.append(ico_sphere(0.03, 0, "#212529").moved((x, 1.68, 0.22)))
+    for y in (1.2, 1.05, 0.9):
+        out.append(ico_sphere(0.035, 0, "#212529").moved((0, y, 0.35)))
+    out.append(torus(0.24, 0.06, 16, 6, _c(color, "#e63946")).moved((0, 1.4, 0)))
+    out.append(cylinder(0.2, 0.28, 12, "#212529").moved((0, 1.8, 0)))
+    out.append(cylinder(0.3, 0.03, 12, "#212529").moved((0, 1.8, 0)))
+    for s in (-1, 1):
+        out.append(tube([(0.3 * s, 1.15, 0), (0.6 * s, 1.35, 0), (0.75 * s, 1.5, 0)], 0.025, 5, "#7f4f24"))
+    return out
+
+
+def m_house_xmas(t=0, color=None):
+    """A house decorated for Christmas: snow on the roof, twinkling lights, a wreath on the door."""
+    out = m_house(t, color or "#9d0208")
+    snow = extrude([(-1.05, 0), (1.05, 0), (0, 0.8)], 1.56, "#ffffff", side_color="#e9ecef").moved((0, 1.06, 0))
+    out.append(snow)
+    for k in range(13):  # lights along both roof edges
+        f = k / 12
+        for s in (-1, 1):
+            x, y = s * (1.0 - f), 1.0 + 0.75 * f
+            col = XMAS_COLORS[(k + (s > 0) * 3) % 5]
+            out.append(ico_sphere(0.05, 0, col, emissive=math.sin(t * 4 + k + s) > -0.3, shadow=False).moved(
+                (x, y, 0.8)))
+    out.append(torus(0.13, 0.045, 14, 6, "#2d6a4f").moved((0, 0, 0), (90, 0, 0)).moved((0, 0.38, 0.69)))
+    out.append(ico_sphere(0.035, 0, "#e63946").moved((0, 0.27, 0.71)))
+    return out
+
+
+
+# ---------------------------------------------------------------- more subjects
+def m_bee(t=0, color=None):
+    """A honeybee: striped body, head, see-through wings that buzz."""
+    out = []
+    for k, (x, r) in enumerate(((-0.32, 0.2), (-0.12, 0.23), (0.08, 0.22), (0.26, 0.17))):
+        out.append(ico_sphere(r, 2, "#ffb703" if k % 2 == 0 else "#212529").moved((x, 0.9, 0)))
+    out.append(ico_sphere(0.17, 2, "#212529").moved((0.48, 0.95, 0)))
+    for z in (-1, 1):
+        out.append(ico_sphere(0.04, 0, "#ffffff", emissive=True).moved((0.6, 1.0, 0.08 * z)))
+        flap = 25 * math.sin(t * 40)
+        wing = ico_sphere(0.22, 1, "#e0fbfc", shine=1.0)
+        wing.v[:, 1] *= 0.12
+        wing.v[:, 0] *= 0.7
+        out.append(wing.moved((0, 0, 0.2 * z), (flap * z, 0, 0)).moved((0.05, 1.12, 0.12 * z)))
+        out.append(tube([(0.55, 1.05, 0.05 * z), (0.65, 1.3, 0.15 * z), (0.72, 1.38, 0.22 * z)], 0.015, 4, "#212529"))
+    out.append(cone(0.05, 0.15, 6, "#212529").moved((0, 0, 0), (0, 0, 90)).moved((-0.48, 0.9, 0)))
+    return [o.moved((0, 0.08 * math.sin(t * 2.5), 0)) for o in out]
+
+
+def m_beehive(t=0, color=None):
+    c = _c(color, "#e9c46a")
+    out = [lathe([(0.0001, 0.0), (0.55, 0.05), (0.7, 0.35), (0.66, 0.7), (0.55, 1.0), (0.38, 1.25), (0.15, 1.42),
+                  (0.0001, 1.46)], 20, c)]
+    for y, r in ((0.35, 0.71), (0.7, 0.67), (1.0, 0.56), (1.25, 0.39)):
+        out.append(torus(r, 0.04, 24, 5, mix(c, "#000", 0.15)).moved((0, y, 0)))
+    out.append(cylinder(0.13, 0.02, 12, "#3d2b1f").moved((0, 0, 0), (90, 0, 0)).moved((0, 0.3, 0.68)))
+    return out
+
+
+def m_iceberg(t=0, color=None):
+    rng = np.random.default_rng(7)
+    prof = [(1.6, 0), (1.4, 0.5), (1.0, 1.4), (0.6, 2.2), (0.25, 2.7), (0.0001, 2.9)]
+    m = lathe(prof, 9, _c(color, "#e0fbfc"), shine=0.5)
+    m.v[:, [0, 2]] *= rng.uniform(0.75, 1.2, (len(m.v), 1))
+    m2 = lathe([(0.9, 0), (0.7, 0.6), (0.3, 1.3), (0.0001, 1.5)], 7, "#caf0f8")
+    m2.v[:, [0, 2]] *= rng.uniform(0.8, 1.2, (len(m2.v), 1))
+    return [m, m2.moved((1.1, 0, 0.4))]
+
+
+def m_great_wall(t=0, color=None):
+    """A stretch of a great stone wall with battlements and a watchtower (Great Wall of China, city walls)."""
+    c = _c(color, "#b5a48b")
+    out = []
+    for k in range(9):
+        x = -4 + k
+        y = 0.25 * math.sin(k * 0.7)
+        seg = box(1.02, 1.0, 0.8, c).moved((x, y, 0.15 * math.sin(k * 0.9)))
+        out.append(seg)
+        for s in (-1, 1):
+            for j in range(2):
+                out.append(box(0.25, 0.25, 0.12, mix(c, "#000", 0.1)).moved(
+                    (x - 0.25 + 0.5 * j, y + 1.0, 0.15 * math.sin(k * 0.9) + 0.36 * s)))
+    out.append(box(1.5, 2.2, 1.5, mix(c, "#000", 0.06)).moved((0.5, 0, 0)))
+    for j in range(3):
+        for s in (-1, 1):
+            out.append(box(0.3, 0.3, 0.15, mix(c, "#000", 0.12)).moved((0.5 - 0.5 + 0.5 * j, 2.2, 0.7 * s)))
+    out.append(extrude([(-0.85, 0), (0.85, 0), (0, 0.6)], 1.6, "#6a040f").moved((0.5, 2.5, 0)))
+    return [o.moved((0, 0, 0), (0, 0, 0), 0.7) for o in out]
+
+
+def m_pizza(t=0, color=None):
+    out = [cylinder(1.0, 0.1, 32, "#e9c46a"), torus(0.97, 0.08, 32, 6, "#d4a373").moved((0, 0.1, 0)),
+           cylinder(0.9, 0.04, 32, "#d62828").moved((0, 0.1, 0)), cylinder(0.86, 0.03, 32, "#ffe8a3").moved((0, 0.142, 0))]
+    rng = np.random.default_rng(4)
+    for k in range(9):
+        a, r = rng.uniform(0, 6.28), rng.uniform(0.15, 0.7)
+        out.append(cylinder(0.12, 0.03, 12, "#9d0208").moved((r * math.cos(a), 0.16, r * math.sin(a))))
+    for k in range(6):
+        a, r = rng.uniform(0, 6.28), rng.uniform(0.1, 0.7)
+        leaf = ico_sphere(0.07, 0, "#2d6a4f")
+        leaf.v[:, 1] *= 0.3
+        out.append(leaf.moved((r * math.cos(a), 0.17, r * math.sin(a))))
+    return [o.moved((0, 0.05, 0), (0, t * 15, 0)) for o in out]
+
+
 # name -> (function, short description). The script writer may use any of these names.
 MODELS = {
     "cube": (m_cube, "a rounded cube"), "sphere": (m_sphere, "a shiny ball"),
@@ -1003,6 +1159,11 @@ MODELS = {
     "gear": (m_gear, "a turning gear (machines, process)"), "coin": (m_coin, "a spinning gold coin"),
     "coins": (m_coins, "stacks of coins (savings, wealth)"), "money": (m_money, "a stack of banknotes"),
     "money_bag": (m_money_bag, "a money bag"), "house": (m_house, "a house (home, housing)"),
+    "christmas_tree": (m_christmas_tree, "a decorated Christmas tree with lights"),
+    "present": (m_present, "a wrapped gift box"), "presents": (m_presents, "a pile of wrapped gifts"),
+    "snowman": (m_snowman, "a snowman"), "bee": (m_bee, "a honeybee"), "beehive": (m_beehive, "a beehive"),
+    "iceberg": (m_iceberg, "an iceberg"), "great_wall": (m_great_wall, "a great stone wall with a watchtower"),
+    "pizza": (m_pizza, "a pizza"), "house_xmas": (m_house_xmas, "a house with Christmas lights and snow"),
     "building": (m_building, "an office building"), "skyscraper": (m_skyscraper, "a skyscraper"),
     "factory": (m_factory, "a factory with smoke (industry, pollution)"), "tree": (m_tree, "a leafy tree"),
     "pine": (m_pine, "a pine tree / forest"), "mountain": (m_mountain, "a snowy mountain"),
@@ -1043,6 +1204,9 @@ MODELS = {
 }
 
 ALIASES = {
+    "xmas_tree": "christmas_tree", "honeybee": "bee", "bees": "bee", "honeybees": "bee", "hive": "beehive",
+    "wall": "great_wall", "great_wall_of_china": "great_wall", "watchtower": "great_wall", "pizzas": "pizza", "gift": "present", "gifts": "presents", "christmas_present": "present",
+    "christmas_presents": "presents", "snow_man": "snowman", "frosty": "snowman",
     "idea": "lightbulb", "bulb": "lightbulb", "light_bulb": "lightbulb", "money_stack": "money", "cash": "money",
     "dollar": "coin", "gold": "coins", "savings": "coins", "wealth": "money_bag", "bank": "building",
     "office": "building", "city": "skyscraper", "home": "house", "earth": "globe", "world": "globe",

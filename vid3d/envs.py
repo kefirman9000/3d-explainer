@@ -381,6 +381,74 @@ def env_blueprint(seed=1, t=0.0):
                 shadow=0.35), []
 
 
+def _falling_snow(t, n=50, x=8.0, z0=-1.0, z1=-9.0, top=6.0):
+    out = []
+    for k in range(n):
+        ph = (t * 0.12 + k / n) % 1
+        out.append(ico_sphere(0.04, 0, "#ffffff", emissive=True, shadow=False).moved(
+            (-x + 2 * x * ((k * 0.618) % 1) + 0.3 * math.sin(t + k), top - ph * top,
+             z0 + (z1 - z0) * ((k * 0.41) % 1))))
+    return out
+
+
+def env_xmas_town(seed=1, t=0.0):
+    """A snowy street at Christmas: decorated houses with lights, Christmas trees, a snowman, falling snow."""
+    rng = _rng(seed)
+    look = Look("#bcd4e6", "#eef5fb", "#f8f9fa", "#e3edf7", fog=0.38)
+    out = [box(30, 0.02, 2.2, "#ced4da", shadow=False).moved((0, 0, 3.4))]
+    cols = ["#9d0208", "#3a5a40", "#1d3557", "#6a040f", "#344e41"]
+    for k, x in enumerate((-10.5, -6.5, 6.5, 10.5)):
+        out += M(MD.build("house_xmas", t, cols[k % len(cols)]), (x, 0, -6.0 + rng.uniform(-0.6, 0.6)),
+                 (0, rng.uniform(-8, 8), 0), 1.7)
+    for x in (-13.5, -2.6, 2.6, 13.5):
+        out += M(MD.build("pine"), (x, 0, -8.8), (0, 0, 0), 1.6)
+    for x, z in ((-4.8, -3.2), (4.8, -3.0)):
+        out += M(MD.build("christmas_tree", t), (x, 0, z), (0, 0, 0), 1.0)
+    out += M(MD.build("snowman"), (-8.2, 0, 0.2), (0, 25, 0), 0.9)
+    for x in (-8, 8):
+        out += M(MD.build("streetlamp"), (x, 0, 2.2), (0, 90 if x < 0 else -90, 0))
+    out += _falling_snow(t)
+    return look, out
+
+
+def env_xmas_room(seed=1, t=0.0):
+    """A cosy living room at Christmas: a lit tree with presents, a fireplace with stockings, garland, snowy window."""
+    look = Look("#fff1e6", "#f8edeb", "#b08968", "#9c6644", fog=0.08, light=(-0.4, 1.0, 0.7))
+    out = _walls("#f8edeb", "#b08968")
+    out += M(MD.build("christmas_tree", t), (-3.3, 0, -3.4), (0, 0, 0), 1.45)
+    out += M(MD.build("presents", t), (-2.2, 0, -2.4), (0, 15, 0), 0.9)
+    # fireplace
+    out += [box(2.6, 1.6, 0.6, "#9c6644").moved((0.6, 0, -5.1)), box(1.5, 0.9, 0.62, "#3d2b1f").moved((0.6, 0, -5.1)),
+            box(3.0, 0.14, 0.8, "#e6ccb2").moved((0.6, 1.6, -5.0))]
+    flick = 0.5 + 0.5 * math.sin(t * 9)
+    out += [cone(0.28, 0.5 + 0.12 * flick, 8, "#ff9f1c", emissive=True, shadow=False).moved((0.4, 0.05, -4.95)),
+            cone(0.22, 0.4 + 0.1 * (1 - flick), 8, "#ffbf69", emissive=True, shadow=False).moved((0.8, 0.05, -4.95))]
+    for k, x in enumerate((-0.2, 0.6, 1.4)):  # stockings
+        c = ("#e63946", "#2d6a4f", "#e63946")[k]
+        out += [box(0.26, 0.42, 0.08, c).moved((x, 1.12, -4.62)), box(0.36, 0.14, 0.08, c).moved((x + 0.05, 1.04, -4.62)),
+                box(0.28, 0.1, 0.09, "#ffffff").moved((x, 1.5, -4.62))]
+    for k in range(17):  # garland lights along the back wall
+        x = -6 + 12 * k / 16
+        y = 4.3 - 0.35 * math.sin(math.pi * ((k % 4) / 4))
+        out.append(ico_sphere(0.07, 0, XMAS[(k) % 5], emissive=math.sin(t * 3 + k) > -0.4, shadow=False).moved(
+            (x, y, -5.3)))
+    out += [ico_sphere(0.05, 0, "#ffffff", emissive=True, shadow=False).moved(
+        (2.9 + 2.2 * ((k * 0.618) % 1), 1.2 + ((t * 0.3 + k / 12) % 1) * 1.6 * -1 + 1.6, -5.33)) for k in range(12)]
+    return look, out
+
+
+def env_winter_city(seed=1, t=0.0):
+    """The city street in winter: snowy ground, white trees, falling snow."""
+    look, out = env_city(seed, t)
+    look.floor, look.floor_edge = "#f1f5f9", "#dde5ee"
+    look.bg_top, look.bg_bottom = "#b8c6d6", "#eef3f8"
+    out += _falling_snow(t, 60)
+    return look, out
+
+
+XMAS = ["#e63946", "#ffd166", "#4cc9f0", "#f72585", "#80ed99"]
+
+
 ENVS = {
     "studio": (env_studio, "clean light studio (default for objects and diagrams)"),
     "white": (env_white, "bright white studio"), "dark": (env_dark, "dark dramatic studio"),
@@ -402,6 +470,9 @@ ENVS = {
     "office": (env_office, "office with desks and computers"),
     "savanna": (env_savanna, "African savanna with an elephant"),
     "history": (env_history, "grassland with an ancient temple and a castle"),
+    "xmas_town": (env_xmas_town, "snowy street at Christmas: decorated houses, lights, Christmas trees, snowman"),
+    "xmas_room": (env_xmas_room, "cosy living room at Christmas: lit tree, presents, fireplace, stockings"),
+    "winter_city": (env_winter_city, "city street in winter with snow"),
 }
 ENV_ALIASES = {"meadow": "grass", "field": "grass", "countryside": "grass", "nature": "grass", "woods": "forest",
                "rainforest": "jungle", "town": "city", "street": "city", "urban": "city", "downtown": "city",
@@ -411,7 +482,9 @@ ENV_ALIASES = {"meadow": "grass", "field": "grass", "countryside": "grass", "nat
                "antarctica": "snow", "alps": "mountains", "valley": "mountains", "volcano": "volcanic",
                "galaxy": "space", "universe": "space", "cosmos": "space", "indoors": "room", "school": "classroom",
                "laboratory": "lab", "work": "office", "africa": "savanna", "ancient": "history",
-               "medieval": "history", "engineering": "blueprint", "technical": "blueprint", "default": "studio"}
+               "medieval": "history", "engineering": "blueprint", "technical": "blueprint", "default": "studio",
+               "christmas": "xmas_town", "xmas": "xmas_town", "holiday": "xmas_town", "living_room": "room",
+               "christmas_room": "xmas_room", "snowy_city": "winter_city", "winter_city": "winter_city"}
 
 
 def resolve(name):

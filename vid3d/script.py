@@ -495,7 +495,8 @@ def _numbers_said(items, narration):
                 forms.add(num_words(int(v)).lower())
         except Exception:
             pass
-        if any(f and f in text for f in forms):
+        from .sanity import _number_said
+        if any(f and f in text for f in forms) or _number_said(v, narration):
             hits += 1
     return hits >= max(1, len(items) // 2)
 
@@ -859,7 +860,7 @@ def generate_project(llm, topic, minutes=10, audience="curious adults", tone="fr
     if not slides:
         raise OllamaError("The AI writer didn't return any usable slides. Check that Ollama is running, or pick a "
                           "bigger model.")
-    finish(slides)
+    finish(slides, topic=f"{outline.get('title', '') if isinstance(outline, dict) else ''} {topic}".strip())
     words = sum(word_count(s["narration"]) for s in slides)
     log(f"Script done: {len(slides)} slides, {words} words (~{words / WORDS_PER_MIN:.1f} min)")
     desc = outline["description"]
@@ -901,7 +902,7 @@ Return JSON: {{"title": "Short title with #shorts", "description": "1-2 sentence
     add_scenes(llm, slides, str(data.get("title") or topic) if isinstance(data, dict) else topic, log, cancel)
     for s in slides:
         s["narration"] = strip_filler(s["narration"])
-    finish(slides)
+    finish(slides, topic=str(data.get("title") or topic) if isinstance(data, dict) else topic)
     title = str(data.get("title") or topic) if isinstance(data, dict) else topic
     return {"title": title, "topic": topic, "description": str(data.get("description", "")) if isinstance(data, dict)
             else "", "format": "short", "tags": data.get("tags", []) if isinstance(data, dict) else [],
@@ -913,7 +914,7 @@ def finish(slides, fix=True, topic=""):
     section marked, cameras vary."""
     if fix:
         from . import sanity
-        sanity.fix_all(slides, topic)
+        sanity.fix_all(slides, topic, log=None)
     prev_sec, prev_cam = None, None
     rng = random.Random(len(slides))
     for i, s in enumerate(slides):
