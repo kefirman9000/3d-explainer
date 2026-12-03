@@ -449,6 +449,12 @@ class PiperTTS:
             import sherpa_onnx
         except ImportError as e:
             raise RuntimeError("Piper voices need sherpa-onnx. Close the app and double-click 'Start 3D Explainer.bat' again.") from e
+        ver = getattr(sherpa_onnx, "__version__", "") or ""
+        if ver[:1].isdigit() and int(ver.split(".")[0]) >= 2:
+            # sherpa-onnx 2.x no longer turns text into sounds for Piper voices: every sentence comes out silent
+            raise RuntimeError(f"Piper voices don't work with sherpa-onnx {ver} (2.0 removed the part that reads "
+                               "text). Close the app and double-click 'Start 3D Explainer.bat': it puts back the "
+                               "version that works. Or pick a Kokoro voice for now.")
         root = os.path.join(VOICE_DIR, "piper")
         d = os.path.join(root, self.mid)
         if not piper_installed(self.mid):
