@@ -103,39 +103,174 @@ class Ollama:
         self.model = default
         return self.model
 
-    def chat_json(self, system, user, retries=3, log=print, cancel=None, num_ctx=None):
-        last = None
+    def chat_json(self, system, user, retries=4, log=print, cancel=None, num_ctx=None):
+        """Ask for JSON and get a dict/list back, whatever the model does: thinking models (qwen3, deepseek-r1,
+        gpt-oss…) are asked not to think out loud, an answer left in the "thinking" part is used, a reply cut off
+        by the context limit is retried with more room, and small JSON slips are repaired."""
+        last, ctx, bad = None, max(self.num_ctx, num_ctx or 0), ""
+        think = getattr(self, "_think_ok", True)   # False once the server says it doesn't know "think"
+        use_format = True
         for attempt in range(retries):
             if cancel and cancel():
                 raise OllamaError("Cancelled")
-            msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+            msgs = [{"role": "system", "content": system + "\nReply with ONE JSON value only: no text before or "
+                                                           "after it, no comments, no markdown."},
+                    {"role": "user", "content": user}]
             if attempt and last:
-                msgs.append({"role": "user", "content": "Your last reply was not valid JSON of the required shape "
-                                                        f"({last}). Reply again with ONLY the JSON."})
+                if bad:
+                    msgs.append({"role": "assistant", "content": bad[:1500]})
+                msgs.append({"role": "user", "content": f"That reply wasn't valid JSON ({last}). Reply again with "
+                                                        "ONLY the complete JSON, nothing else."})
+            body = {"model": self.model, "messages": msgs, "stream": False,
+                    "options": {"temperature": self.temperature if attempt < 2 else 0.2, "num_ctx": ctx}}
+            if use_format:
+                body["format"] = "json"
+            if think:
+                body["think"] = False
             try:
-                r = requests.post(self.url + "/api/chat", json={
-                    "model": self.model, "messages": msgs, "stream": False, "format": "json",
-                    "options": {"temperature": self.temperature, "num_ctx": max(self.num_ctx, num_ctx or 0)},
-                }, timeout=self.timeout)
-                r.raise_for_status()
-                return parse_json(r.json()["message"]["content"])
+                r = requests.post(self.url + "/api/chat", json=body, timeout=self.timeout)
+                if r.status_code == 400 and "think" in r.text.lower() and think:
+                    think = self._think_ok = False      # an older Ollama: ask again without it
+                    body.pop("think", None)
+                    r = requests.post(self.url + "/api/chat", json=body, timeout=self.timeout)
+                if r.status_code == 404:
+                    raise OllamaError(f"Ollama doesn't have the model '{self.model}'. Pick another in the Script "
+                                      "tab, or leave it on automatic.")
+                if r.status_code >= 400:
+                    try:
+                        msg = r.json().get("error") or r.text
+                    except ValueError:
+                        msg = r.text
+                    raise ValueError(f"Ollama error {r.status_code}: {str(msg)[:160]}")
+                j = r.json()
+                m = j.get("message") or {}
+                text = (m.get("content") or "").strip()
+                if not text and (m.get("thinking") or "").strip():
+                    text = m["thinking"]                # some thinking models put the answer here
+                if j.get("done_reason") == "length" and ctx < 32768:
+                    ctx = min(32768, ctx * 2)            # cut off: give it more room next time
+                    if not _looks_complete(text):
+                        raise ValueError("the reply was cut off before the JSON finished")
+                if not text:
+                    raise ValueError("the model sent back an empty reply")
+                return parse_json(text)
             except requests.ConnectionError as e:
                 raise OllamaError(f"Can't reach Ollama at {self.url}. Is it running? ({e})")
-            except (ValueError, KeyError) as e:
+            except requests.Timeout:
+                last, bad = "it took too long to answer", ""
+                log(f"  the AI writer took too long, retrying ({attempt + 1}/{retries})")
+                continue
+            except (ValueError, KeyError, TypeError) as e:
                 last = str(e)[:120]
-                log(f"  model reply wasn't usable JSON, retrying ({attempt + 1}/{retries})")
-        raise OllamaError(f"Model kept returning invalid JSON: {last}")
+                try:
+                    bad = text
+                except NameError:
+                    bad = ""
+                if attempt == 1:
+                    use_format = False   # some models do better without Ollama's JSON mode
+                log(f"  model reply wasn't usable JSON ({last}), retrying ({attempt + 1}/{retries})")
+            finally:
+                text = ""
+        raise OllamaError(f"The AI writer ({self.model}) kept sending back something that isn't JSON ({last}). "
+                          "Try again, or pick another model in the Script tab: qwen2.5:7b or llama3.1:8b are "
+                          "the most reliable. Very small models (under 3B) often can't do this.")
+
+
+def _looks_complete(text):
+    t = (text or "").strip()
+    return bool(t) and t[-1] in "}]" and t.count("{") <= t.count("}") and t.count("[") <= t.count("]")
+
+
+def _strip_noise(text):
+    """Take away what isn't JSON: <think> blocks, code fences, text around the first {…} or […]."""
+    text = re.sub(r"(?is)<think>.*?</think>", "", text or "")
+    text = re.sub(r"(?is)^.*?</think>", "", text)          # an unclosed opening think tag
+    text = re.sub(r"^```(?:json|JSON)?\s*|```\s*$", "", text.strip(), flags=re.M).strip()
+    return text
+
+
+def _repair(text):
+    """Fix the slips models make: curly quotes, comments, trailing commas, Python words, unclosed brackets."""
+    t = text.replace("\u201c", '"').replace("\u201d", '"').replace("\ufeff", "")
+    out, i, n, in_str, esc = [], 0, len(t), False, False
+    while i < n:                         # drop // and /* */ comments outside strings
+        c = t[i]
+        if in_str:
+            out.append(c)
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True
+            out.append(c)
+        elif t.startswith("//", i):
+            j = t.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        elif t.startswith("/*", i):
+            j = t.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        else:
+            out.append(c)
+        i += 1
+    t = "".join(out)
+    t = re.sub(r",\s*([}\]])", r"\1", t)                  # trailing commas
+    t = re.sub(r"(?<=[:\[,\s])True\b", "true", t)
+    t = re.sub(r"(?<=[:\[,\s])False\b", "false", t)
+    t = re.sub(r"(?<=[:\[,\s])None\b", "null", t)
+    # close what a cut-off reply left open (drop a half-written last item first)
+    stack, in_str, esc = [], False, False
+    for c in t:
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True
+        elif c in "{[":
+            stack.append("}" if c == "{" else "]")
+        elif c in "}]" and stack:
+            stack.pop()
+    if stack or in_str:
+        if in_str:
+            t += '"'
+        t = re.sub(r',\s*"[^"]*"\s*:\s*("[^"]*"?)?\s*$', "", t)   # a key with no value yet
+        t = re.sub(r",\s*$", "", t)
+        t += "".join(reversed(stack))
+        t = re.sub(r",\s*([}\]])", r"\1", t)
+    return t
 
 
 def parse_json(text):
-    text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
+    text = _strip_noise(text)
+    if not text:
+        raise ValueError("no JSON found")
     try:
         return json.loads(text)
     except json.JSONDecodeError:
-        m = re.search(r"[\[{].*[\]}]", text, flags=re.S)
-        if m:
-            return json.loads(m.group(0))
+        pass
+    starts = [k for k in (text.find("{"), text.find("[")) if k >= 0]
+    if not starts:
         raise ValueError("no JSON found")
+    body = text[min(starts):]
+    end = max(body.rfind("}"), body.rfind("]"))
+    for cand in ([body[:end + 1]] if end > 0 else []) + [body]:
+        for fix in (lambda x: x, _repair):
+            try:
+                return json.loads(fix(cand))
+            except json.JSONDecodeError:
+                continue
+    try:   # several JSON values in a row: use the first whole one
+        return json.JSONDecoder().raw_decode(body)[0]
+    except json.JSONDecodeError as e:
+        raise ValueError(f"broken JSON ({e.msg} at character {e.pos})")
 
 
 def word_count(t):
