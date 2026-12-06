@@ -677,7 +677,7 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------------ voices (all of them, filtered)
     def _voice_catalog(self):
-        """(voice id, label) for every voice: your signature blend, the free on-PC voices, your cloned voice, and
+        """(voice id, label) for every voice: your signature blend, your Mynah voices, the free on-PC voices, your cloned voice, and
         premium voices whose key you've added (load them in the Voice tab)."""
         from vid3d import tts
         out = []
@@ -685,6 +685,7 @@ class App(tk.Tk):
             a, b, w = tts.parse_blend(self.s["voice_blend"])
             if b:
                 out.append((tts.blend_id(a, b, w), self.SIGNATURE + " · " + tts.blend_label(a, b, w)))
+        out += tts.mynah_voice_choices()
         out += tts.local_voice_choices()
         if self.s.get("clone_sample"):
             out.append(("clone:" + self.s["clone_sample"],
@@ -717,7 +718,7 @@ class App(tk.Tk):
         if flt == "Fun & characters":
             return vid.split(":", 1)[-1] in self.FUN_VOICES or label.startswith(self.SIGNATURE)
         if flt == "Premium & cloned":
-            return kind in tuple(tts.CLOUD) + ("clone",) or label.startswith(self.SIGNATURE)
+            return kind in tuple(tts.CLOUD) + ("clone", "mynah") or label.startswith(self.SIGNATURE)
         return True
 
     def _easy_voice_names(self):
